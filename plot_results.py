@@ -229,6 +229,13 @@ def first_hit_evals(
     return hits
 
 
+def run_hits(runs: list[RunData], targets: np.ndarray) -> np.ndarray:
+    hits = np.full((len(runs), targets.size), np.nan)
+    for row, run in enumerate(runs):
+        hits[row] = first_hit_evals(run.evals, run.best_y, targets)
+    return hits
+
+
 def build_dimension_stats(
     problems: list[ProblemData], targets: np.ndarray
 ) -> list[DimensionStats]:
@@ -239,9 +246,7 @@ def build_dimension_stats(
         ]
         if not runs:
             continue
-        hits = np.full((len(runs), targets.size), np.nan)
-        for row, run in enumerate(runs):
-            hits[row] = first_hit_evals(run.evals, run.best_y, targets)
+        hits = run_hits(runs, targets)
         stats.append(
             DimensionStats(
                 dimension=dimension,
@@ -260,13 +265,26 @@ def expected_running_time(hit_evals: np.ndarray, budget: float) -> float:
     return (solved.sum() + (hit_evals.size - solved.size) * budget) / solved.size
 
 
-def ecdf_curve(hit_values: np.ndarray, total: int) -> tuple[np.ndarray, np.ndarray] | None:
+def ecdf_curve(
+    hit_values: np.ndarray,
+    total: int,
+    x_left: float | None = None,
+    x_right: float | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Solved fraction as a step curve, optionally flattened out to x_left/x_right."""
     solved = np.sort(hit_values[~np.isnan(hit_values)])
     if solved.size == 0:
         return None
-    xs = np.concatenate(([solved[0] * 0.5], solved))
-    ys = np.concatenate(([0.0], np.arange(1, solved.size + 1) / total))
-    return xs, ys
+    xs = [float(value) for value in solved]
+    ys = [float(fraction) for fraction in np.arange(1, solved.size + 1) / total]
+    left = solved[0] * 0.5 if x_left is None else x_left
+    if left < solved[0]:
+        xs.insert(0, left)
+        ys.insert(0, 0.0)
+    if x_right is not None and x_right > solved[-1]:
+        xs.append(x_right)
+        ys.append(ys[-1])
+    return np.asarray(xs), np.asarray(ys)
 
 
 def target_index(targets: np.ndarray, exponent: int) -> int:
@@ -276,27 +294,33 @@ def target_index(targets: np.ndarray, exponent: int) -> int:
 
 def plot_ecdf(plt, stats: DimensionStats, out_dir: str) -> str:
     budget_per_dim = stats.budget / stats.dimension
-    fig, ax = plt.subplots(figsize=(7.0, 5.0))
-    xs, ys = ecdf_curve(
-        stats.hits.flatten() / stats.dimension, stats.n_runs * stats.targets.size
-    )
-    if xs is not None:
-        ax.plot(
-            xs,
-            ys,
-            color="black",
-            linewidth=2.0,
-            label=f"all {stats.targets.size} targets",
+    x_right = budget_per_dim * 1.05
+    series: list[tuple[np.ndarray, int, str, dict]] = []
+    aggregated = stats.hits.flatten() / stats.dimension
+    if not np.isnan(aggregated).all():
+        series.append(
+            (
+                aggregated,
+                stats.n_runs * stats.targets.size,
+                f"all {stats.targets.size} targets",
+                {"color": "black", "linewidth": 2.0},
+            )
         )
     for exponent in SELECTED_TARGET_EXPONENTS:
         column = stats.hits[:, target_index(stats.targets, exponent)] / stats.dimension
-        curve = ecdf_curve(column, stats.n_runs)
-        if curve is None:
+        if np.isnan(column).all():
             continue
-        xs, ys = curve
-        ax.plot(xs, ys, label=f"Δf ≤ 1e{exponent // 5}")
+        series.append((column, stats.n_runs, f"Δf ≤ 1e{exponent // 5}", {}))
+    fig, ax = plt.subplots(figsize=(7.0, 5.0))
+    if series:
+        x_left = 0.5 * min(float(np.nanmin(hits)) for hits, _, _, _ in series)
+        for hits, total, label, style in series:
+            xs, ys = ecdf_curve(hits, total, x_left=x_left, x_right=x_right)
+            ax.plot(xs, ys, label=label, **style)
+        ax.set_xlim(left=x_left, right=x_right)
+    else:
+        ax.set_xlim(right=x_right)
     ax.set_xscale("log")
-    ax.set_xlim(right=budget_per_dim * 1.05)
     ax.set_xlabel("Evaluations / dimension")
     ax.set_ylabel("Fraction solved")
     ax.set_title(f"BBOB ECDF — f1–f24, 25 instances, n = {stats.dimension}")
@@ -335,6 +359,71 @@ def plot_ert(plt, stats_by_dim: list[DimensionStats], out_dir: str) -> str:
     ax.legend()
     fig.tight_layout()
     path = os.path.join(out_dir, "ert_targets.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
+def plot_ert_grid(plt, problems: list[ProblemData], targets: np.ndarray, out_dir: str) -> str:
+    dimensions = sorted({problem.dimension for problem in problems})
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    dim_color = {dim: colors[i % len(colors)] for i, dim in enumerate(dimensions)}
+    grouped: dict[int, dict[int, ProblemData]] = {}
+    for problem in problems:
+        grouped.setdefault(problem.problem_id, {})[problem.dimension] = problem
+    fig, axes = plt.subplots(6, 4, figsize=(14.0, 18.0), layout="constrained")
+    for problem_id in range(1, 25):
+        ax = axes[(problem_id - 1) // 4][(problem_id - 1) % 4]
+        group = grouped.get(problem_id, {})
+        if not group:
+            ax.set_visible(False)
+            continue
+        function_name = next(iter(group.values())).function_name
+        ax.set_title(f"f{problem_id} {function_name}".strip(), fontsize=9)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.grid(True, which="both", alpha=0.3)
+        ax.tick_params(labelsize=8)
+        hardest: float | None = None
+        easiest: float | None = None
+        for dimension in dimensions:
+            problem = group.get(dimension)
+            if problem is None:
+                continue
+            hits = run_hits(problem.runs, targets)
+            ert = np.array(
+                [
+                    expected_running_time(hits[:, column], EVALS_PER_DIMENSION * dimension)
+                    for column in range(targets.size)
+                ]
+            ) / dimension
+            if np.isnan(ert).all():
+                continue
+            ax.plot(
+                targets,
+                ert,
+                marker="o",
+                markersize=3.0,
+                linewidth=1.2,
+                color=dim_color[dimension],
+            )
+            finite = targets[~np.isnan(ert)]
+            if finite.size:
+                hardest = finite.min() if hardest is None else min(hardest, float(finite.min()))
+                easiest = finite.max() if easiest is None else max(easiest, float(finite.max()))
+        if hardest is not None:
+            ax.set_xlim(easiest * 1.3, hardest * 0.7)
+    for row in range(6):
+        axes[row][0].set_ylabel("ERT / dimension", fontsize=10)
+    for col in range(4):
+        axes[5][col].set_xlabel("target precision Δf", fontsize=10)
+    legend_handles = [
+        plt.Line2D([], [], color=dim_color[dimension], label=f"n = {dimension}")
+        for dimension in dimensions
+    ]
+    fig.suptitle("ERT per problem — BBOB f1–f24, 25 instances", fontsize=14)
+    fig.legend(handles=legend_handles, loc="outside upper center", ncol=len(dimensions))
+    path = os.path.join(out_dir, "ert_grid.png")
     fig.savefig(path, dpi=150)
     plt.close(fig)
     return path
@@ -400,6 +489,7 @@ def main(argv: list[str] | None = None) -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     figures = [plot_ecdf(plt, stats, args.out_dir) for stats in stats_by_dim]
     figures.append(plot_ert(plt, stats_by_dim, args.out_dir))
+    figures.append(plot_ert_grid(plt, problems, targets, args.out_dir))
     print_summary(stats_by_dim, figures, warnings)
     if args.show:
         plt.show()
