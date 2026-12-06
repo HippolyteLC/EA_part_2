@@ -201,3 +201,60 @@ def test_run_bbob_experiment_with_sobol_initialization(tmp_path, monkeypatch):
     assert set(results) == {1}
     assert [len(instances) for instances in results.values()] == [2]
     assert list((tmp_path / "problem_1_dim_2").rglob("*.dat"))
+
+
+@pytest.mark.parametrize("step_size_mode", ["global", "individual", "correlated"])
+def test_optimize_respects_evaluation_budget_with_batching(step_size_mode):
+    config = EvolutionStrategyConfig(
+        parent_count=3, offspring_count=7, step_size_mode=step_size_mode
+    )
+    result = EvolutionStrategy(3, config, rng_seed=[42, 1]).optimize(
+        _quadratic, max_evaluations=23
+    )
+    assert result.evaluations_used == 23
+    assert np.isfinite(result.best_fitness)
+
+
+def test_apply_correlated_rotation_batch_matches_single_rows():
+    es = make_es(4)
+    rng = np.random.default_rng(0)
+    steps = rng.normal(size=(7, 4))
+    angles = rng.normal(size=(7, es.angle_count))
+    batch_rotated = es._apply_correlated_rotation(steps.copy(), angles)
+    assert batch_rotated.shape == (7, 4)
+    for row in range(7):
+        single_rotated = es._apply_correlated_rotation(steps[row].copy(), angles[row])
+        assert np.allclose(batch_rotated[row], single_rotated)
+
+
+def test_parallel_workers_match_serial_results(tmp_path, monkeypatch):
+    monkeypatch.setattr(ES, "EVALUATIONS_PER_DIMENSION", 200)
+    config = EvolutionStrategyConfig(parent_count=2, offspring_count=4, seed=1)
+    serial_results = run_bbob_experiment(
+        problem_dimension=2,
+        es_config=config,
+        problem_ids=[1, 2],
+        instance_ids=[1, 2],
+        output_root=str(tmp_path / "serial"),
+    )
+    parallel_results = run_bbob_experiment(
+        problem_dimension=2,
+        es_config=config,
+        problem_ids=[1, 2],
+        instance_ids=[1, 2],
+        output_root=str(tmp_path / "parallel"),
+        workers=2,
+    )
+    assert set(serial_results) == set(parallel_results) == {1, 2}
+    for problem_id in (1, 2):
+        assert [r.best_fitness for r in serial_results[problem_id]] == [
+            r.best_fitness for r in parallel_results[problem_id]
+        ]
+        assert [r.evaluations_used for r in serial_results[problem_id]] == [
+            r.evaluations_used for r in parallel_results[problem_id]
+        ]
+    for serial_dat, parallel_dat in zip(
+        sorted((tmp_path / "serial").rglob("*.dat")),
+        sorted((tmp_path / "parallel").rglob("*.dat")),
+    ):
+        assert serial_dat.read_bytes() == parallel_dat.read_bytes()

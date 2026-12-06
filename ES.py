@@ -5,10 +5,11 @@ import json
 import math
 import os
 import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import datetime
 from importlib.metadata import version as package_version
-from typing import Callable, Literal, Sequence
+from typing import Callable, Literal, NamedTuple, Sequence
 
 import numpy as np
 from scipy.stats import qmc
@@ -16,6 +17,7 @@ from scipy.stats import qmc
 # https://iohprofiler.github.io/IOHexp/ and
 # https://pypi.org/project/ioh/
 from ioh import get_problem, logger, ProblemClass
+from ioh.iohcpp.problem import RealSingleObjective
 
 from config import (
     ALGORITHM_VERSION,
@@ -58,6 +60,25 @@ def _sobol_initial_positions(
         )
         unit_points = sampler.random(pop_size)
     return SEARCH_SPACE_MIN + unit_points * (SEARCH_SPACE_MAX - SEARCH_SPACE_MIN)
+
+
+def _evaluate_batch(
+    objective_function: Callable[[np.ndarray], float | np.ndarray],
+    candidates: np.ndarray,
+) -> np.ndarray:
+    """Evaluate a (batch_size, dimension) array of candidate solutions.
+
+    ioh problems support native batch evaluation through a single 2-D call,
+    which avoids per-individual call overhead; any other callable is evaluated
+    row by row so arbitrary single-solution objectives keep working.
+    """
+    if isinstance(objective_function, RealSingleObjective):
+        return np.asarray(objective_function(candidates), dtype=float)
+    return np.fromiter(
+        (objective_function(row) for row in candidates),
+        dtype=float,
+        count=candidates.shape[0],
+    )
 
 
 class EvolutionStrategy:
@@ -132,34 +153,40 @@ class EvolutionStrategy:
             )
             angles = np.zeros((pop_size, self.angle_count), dtype=float)
 
-        fitnesses = np.empty(pop_size, dtype=float)
-        evaluations_used = 0
-        for index in range(pop_size):
-            if evaluations_used >= max_evaluations:
-                fitnesses[index:] = np.inf
-                break
-            fitnesses[index] = float(objective_function(positions[index]))
-            evaluations_used += 1
+        fitnesses = np.full(pop_size, np.inf)
+        initial_count = min(pop_size, max_evaluations)
+        if initial_count > 0:
+            fitnesses[:initial_count] = _evaluate_batch(
+                objective_function, positions[:initial_count]
+            )
+        evaluations_used = initial_count
 
         return positions, step_sizes, angles, fitnesses, evaluations_used
 
-    def _recombine_vector(self, parent_values: np.ndarray, mode: RecombinationMode) -> np.ndarray:
+    def _recombine_matrix(
+        self, parent_values: np.ndarray, mode: RecombinationMode, batch_size: int
+    ) -> np.ndarray:
+        """Recombine parents into a (batch_size, width) array of offspring values."""
         num_parents, width = parent_values.shape
         if num_parents == 1:
-            return parent_values[0].copy()
+            return np.repeat(parent_values, batch_size, axis=0)
 
         if self.config.global_recombination:
             if mode == "intermediary":
-                return np.mean(parent_values, axis=0)
-            parent_indices = self.rng.integers(0, num_parents, size=width)
+                return np.broadcast_to(
+                    parent_values.mean(axis=0), (batch_size, width)
+                ).copy()
+            parent_indices = self.rng.integers(0, num_parents, size=(batch_size, width))
             return parent_values[parent_indices, np.arange(width)]
 
-        first_idx, second_idx = self.rng.choice(num_parents, size=2, replace=False)
-        first_parent = parent_values[first_idx]
-        second_parent = parent_values[second_idx]
+        # two distinct parents per offspring: an argsort of one random score per
+        # (offspring, parent) cell yields a uniformly random ordered pair
+        permutations = self.rng.random((batch_size, num_parents)).argsort(axis=1)
+        first_parent = parent_values[permutations[:, 0]]
+        second_parent = parent_values[permutations[:, 1]]
         if mode == "intermediary":
             return (first_parent + second_parent) / 2
-        mask = self.rng.integers(0, 2, size=width).astype(bool)
+        mask = self.rng.integers(0, 2, size=(batch_size, width)).astype(bool)
         return np.where(mask, first_parent, second_parent)
 
     def _apply_correlated_rotation(
@@ -167,69 +194,105 @@ class EvolutionStrategy:
         uncorrelated_step: np.ndarray,
         offspring_angles: np.ndarray,
     ) -> np.ndarray:
-        rotated_step = uncorrelated_step.copy()
+        """Apply the angle-parameterised Givens rotations to mutation vectors.
+
+        Accepts either a single step vector with its angle vector, or a whole
+        (batch_size, dimension) batch with (batch_size, angle_count) angles. The
+        rotations must be applied sequentially per pair, but each pair rotation
+        is applied to every row of the batch at once.
+        """
+        single = uncorrelated_step.ndim == 1
+        if single:
+            uncorrelated_step = uncorrelated_step.reshape(1, -1)
+            offspring_angles = offspring_angles.reshape(1, -1)
+
+        # work in (dimension, batch) layout so each rotated coordinate is a
+        # contiguous array over the batch
+        rotated_step = np.ascontiguousarray(uncorrelated_step.T)
+        scaled_angles = offspring_angles.T * self.config.rotation_factor
+        cosines = np.cos(scaled_angles)
+        sines = np.sin(scaled_angles)
         angle_index = 0
         for idx_low in range(self.problem_dimension - 1):
             for idx_high in range(idx_low + 1, self.problem_dimension):
-                angle = offspring_angles[angle_index] * self.config.rotation_factor
-                cos_a = math.cos(angle)
-                sin_a = math.sin(angle)
+                cos_a = cosines[angle_index]
+                sin_a = sines[angle_index]
                 val_low = rotated_step[idx_low]
                 val_high = rotated_step[idx_high]
-                rotated_step[idx_high] = val_low * sin_a + val_high * cos_a
-                rotated_step[idx_low] = val_low * cos_a - val_high * sin_a
+                new_high = val_low * sin_a + val_high * cos_a
+                new_low = val_low * cos_a - val_high * sin_a
+                rotated_step[idx_high] = new_high
+                rotated_step[idx_low] = new_low
                 angle_index += 1
-        return rotated_step
+        rotated = rotated_step.T
+        return rotated[0] if single else rotated
 
-    def _generate_offspring(
+    def _generate_offspring_batch(
         self,
         parent_positions: np.ndarray,
         parent_step_sizes: np.ndarray,
         parent_angles: np.ndarray | None,
+        batch_size: int,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        recombined_position = self._recombine_vector(
+        """Generate a whole batch of offspring as (batch_size, dimension) arrays."""
+        recombined_position = self._recombine_matrix(
             parent_positions,
             self.config.recombination_mode,
+            batch_size,
         )
 
         step_recomb_mode: RecombinationMode = (
             "intermediary" if self.config.recombine_step_sizes_intermediary else "discrete"
         )
-        recombined_step = self._recombine_vector(parent_step_sizes, step_recomb_mode)
+        recombined_step = self._recombine_matrix(parent_step_sizes, step_recomb_mode, batch_size)
 
         if self.config.step_size_mode == "global":
-            perturbation = math.exp(self.single_learning_rate * float(self.rng.standard_normal()))
-            offspring_step = np.array([float(recombined_step[0]) * perturbation], dtype=float)
-            gaussian_noise = self.rng.standard_normal(self.problem_dimension)
-            offspring_position = recombined_position + offspring_step[0] * gaussian_noise
+            # one flat block keeps the per-offspring draw order: first the step
+            # perturbation, then the position noise
+            draws = self.rng.standard_normal((batch_size, 1 + self.problem_dimension))
+            perturbation = np.exp(self.single_learning_rate * draws[:, 0])
+            offspring_step = recombined_step * perturbation[:, None]
+            offspring_position = recombined_position + offspring_step * draws[:, 1:]
             return offspring_position, offspring_step, None
 
-        global_noise = float(self.rng.standard_normal())
-        local_noise = self.rng.standard_normal(self.problem_dimension)
+        # one flat block keeps the per-offspring draw order: global noise, local
+        # noise, then the position noise
+        draws = self.rng.standard_normal(
+            (batch_size, 1 + 2 * self.problem_dimension)
+        )
+        global_noise = draws[:, 0]
+        local_noise = draws[:, 1 : self.problem_dimension + 1]
+        gaussian_noise = draws[:, self.problem_dimension + 1 :]
         step_multiplier = np.exp(
-            self.global_learning_rate * global_noise + self.local_learning_rate * local_noise
+            self.global_learning_rate * global_noise[:, None]
+            + self.local_learning_rate * local_noise
         )
         offspring_step = recombined_step * step_multiplier
 
         if self.config.step_size_mode == "individual" or parent_angles is None:
-            gaussian_noise = self.rng.standard_normal(self.problem_dimension)
             offspring_position = recombined_position + offspring_step * gaussian_noise
             return offspring_position, offspring_step, None
 
         if self.config.recombine_angles:
-            recombined_angles = self._recombine_vector(parent_angles, "discrete")
+            recombined_angles = self._recombine_matrix(parent_angles, "discrete", batch_size)
         else:
             # copy a parent's angles otherwise
-            chosen_parent = int(self.rng.integers(0, parent_angles.shape[0]))
-            recombined_angles = parent_angles[chosen_parent].copy()
+            chosen_parents = self.rng.integers(0, parent_angles.shape[0], size=batch_size)
+            recombined_angles = parent_angles[chosen_parents]
 
-        angle_noise = self.rng.normal(0.0, self.config.angle_learning_rate, size=self.angle_count)
+        angle_noise = self.rng.normal(
+            0.0, self.config.angle_learning_rate, size=(batch_size, self.angle_count)
+        )
         offspring_angles = recombined_angles + angle_noise
         wrapped_mask = np.abs(offspring_angles) > math.pi
         offspring_angles[wrapped_mask] -= 2.0 * math.pi * np.sign(offspring_angles[wrapped_mask])
 
-        uncorrelated_mutation = offspring_step * self.rng.standard_normal(self.problem_dimension)
-        correlated_mutation = self._apply_correlated_rotation(uncorrelated_mutation, offspring_angles)
+        uncorrelated_mutation = (
+            offspring_step * self.rng.standard_normal((batch_size, self.problem_dimension))
+        )
+        correlated_mutation = self._apply_correlated_rotation(
+            uncorrelated_mutation, offspring_angles
+        )
         offspring_position = recombined_position + correlated_mutation
         return offspring_position, offspring_step, offspring_angles
 
@@ -260,34 +323,21 @@ class EvolutionStrategy:
             remaining_budget = budget - evaluations_used
             batch_size = min(self.config.offspring_count, remaining_budget)
 
-            offspring_positions = np.empty((batch_size, self.problem_dimension), dtype=float)
-            step_cols = 1 if self.config.step_size_mode == "global" else self.problem_dimension
-            offspring_step_sizes = np.empty((batch_size, step_cols), dtype=float)
-            offspring_angles = (
-                np.empty((batch_size, self.angle_count), dtype=float)
-                if self.config.step_size_mode == "correlated"
-                else None
-            )
-            offspring_fitnesses = np.empty(batch_size, dtype=float)
-
-            for idx in range(batch_size):
-                pos_c, step_c, ang_c = self._generate_offspring(
+            offspring_positions, offspring_step_sizes, offspring_angles = (
+                self._generate_offspring_batch(
                     parent_positions,
                     parent_step_sizes,
                     parent_angles,
+                    batch_size,
                 )
-                offspring_positions[idx] = pos_c
-                offspring_step_sizes[idx] = step_c
-                if offspring_angles is not None and ang_c is not None:
-                    offspring_angles[idx] = ang_c
+            )
+            offspring_fitnesses = _evaluate_batch(objective_function, offspring_positions)
+            evaluations_used += batch_size
 
-                fitness_val = float(objective_function(pos_c))
-                offspring_fitnesses[idx] = fitness_val
-                evaluations_used += 1
-
-                if fitness_val < best_fitness:
-                    best_fitness = fitness_val
-                    best_solution = pos_c.copy()
+            batch_best = int(np.argmin(offspring_fitnesses))
+            if float(offspring_fitnesses[batch_best]) < best_fitness:
+                best_fitness = float(offspring_fitnesses[batch_best])
+                best_solution = offspring_positions[batch_best].copy()
 
             if self.config.selection_mode == "plus":
                 combined_positions = np.vstack((parent_positions, offspring_positions))
@@ -414,15 +464,72 @@ def prepare_experiment_dir(
     return experiment_dir
 
 
+class ProblemFolderTask(NamedTuple):
+    """One unit of parallel work: all instances of a single BBOB problem."""
+
+    problem_id: int
+    problem_dimension: int
+    es_config: EvolutionStrategyConfig
+    output_root: str
+    instance_ids: list[int]
+    budget: int
+    algorithm_name: str
+    algorithm_info: str
+    es_class: type[EvolutionStrategy]
+
+
+def _run_problem_folder(
+    task: ProblemFolderTask,
+) -> tuple[int, list[OptimizationResult]]:
+    """Run every instance of one BBOB problem, logging into its own run folder.
+
+    Each task owns exactly one problem folder and thus one IOH logger, so
+    parallel workers never write to the same folder; the instances of a folder
+    are executed sequentially, matching the serial execution order.
+    """
+    problem_run_folder = f"problem_{task.problem_id}_dim_{task.problem_dimension}"
+    problem = get_problem(
+        fid=task.problem_id,
+        dimension=task.problem_dimension,
+        instance=task.instance_ids[0],
+        problem_class=ProblemClass.BBOB,
+    )
+    problem_logger = logger.Analyzer(
+        root=task.output_root,
+        folder_name=problem_run_folder,
+        algorithm_name=task.algorithm_name,
+        algorithm_info=task.algorithm_info,
+    )
+    problem.attach_logger(problem_logger)
+
+    instance_results: list[OptimizationResult] = []
+    for instance_id in task.instance_ids:
+        instance_results.append(
+            run_single_problem_instance(
+                problem=problem,
+                instance_id=instance_id,
+                problem_dimension=task.problem_dimension,
+                es_class=task.es_class,
+                es_config=task.es_config,
+                max_evaluations=task.budget,
+            )
+        )
+
+    problem.reset()
+    problem_logger.close()
+    return task.problem_id, instance_results
+
+
 def run_bbob_experiment(
     problem_dimension: int,
     es_config: EvolutionStrategyConfig,
     problem_ids: range | list[int] = range(1, 25),
-    instance_ids: range | list[int] = range(1, 26),
+    instance_ids: range | list[int] = range(1, 25),
     output_root: str = "data",
     algorithm_name: str = "evolution strategy",
     algorithm_info: str = "Practical assignment part 2 of the EA course",
     es_class: type[EvolutionStrategy] = EvolutionStrategy,
+    workers: int = 1,
 ) -> dict[int, list[OptimizationResult]]:
     """Run the ES algorithm across all specified BBOB problems and 25 instances with IOH logging.
 
@@ -431,48 +538,52 @@ def run_bbob_experiment(
     and returns all instance results keyed by problem ID. Problem folders that
     already exist under output_root are skipped entirely, so re-invocations
     resume an experiment instead of appending duplicate runs.
+
+    With workers > 1 the pending problem folders are distributed over a process
+    pool, one folder per task, so each worker process writes to its own folder.
+    The returned mapping always follows the order of problem_ids.
     """
     experiment_results: dict[int, list[OptimizationResult]] = {}
     budget = EVALUATIONS_PER_DIMENSION * problem_dimension
     experiment_info = f"{algorithm_info} | {experiment_dirname(es_config)}"
 
+    pending_tasks: list[ProblemFolderTask] = []
     for problem_id in problem_ids:
         problem_run_folder = f"problem_{problem_id}_dim_{problem_dimension}"
         problem_dir = os.path.join(output_root, problem_run_folder)
         if os.path.isdir(problem_dir):
             print(f"skipping existing {problem_dir}")
             continue
-        problem = get_problem(
-            fid=problem_id,
-            dimension=problem_dimension,
-            instance=instance_ids[0],
-            problem_class=ProblemClass.BBOB,
-        )
-        problem_logger = logger.Analyzer(
-            root=output_root,
-            folder_name=problem_run_folder,
-            algorithm_name=algorithm_name,
-            algorithm_info=experiment_info,
-        )
-        problem.attach_logger(problem_logger)
-
-        instance_results: list[OptimizationResult] = []
-        for instance_id in instance_ids:
-            single_result = run_single_problem_instance(
-                problem=problem,
-                instance_id=instance_id,
+        pending_tasks.append(
+            ProblemFolderTask(
+                problem_id=problem_id,
                 problem_dimension=problem_dimension,
-                es_class=es_class,
                 es_config=es_config,
-                max_evaluations=budget,
+                output_root=output_root,
+                instance_ids=list(instance_ids),
+                budget=budget,
+                algorithm_name=algorithm_name,
+                algorithm_info=experiment_info,
+                es_class=es_class,
             )
-            instance_results.append(single_result)
+        )
 
-        problem.reset()
-        problem_logger.close()
-        experiment_results[problem_id] = instance_results
+    if workers > 1 and len(pending_tasks) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(_run_problem_folder, task) for task in pending_tasks]
+            for future in as_completed(futures):
+                problem_id, instance_results = future.result()
+                experiment_results[problem_id] = instance_results
+    else:
+        for task in pending_tasks:
+            problem_id, instance_results = _run_problem_folder(task)
+            experiment_results[problem_id] = instance_results
 
-    return experiment_results
+    return {
+        problem_id: experiment_results[problem_id]
+        for problem_id in problem_ids
+        if problem_id in experiment_results
+    }
 
 
 def compute_instance_optimum_error(
@@ -549,6 +660,12 @@ def build_cli_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--initial-step-size", type=float, default=1.0)
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="number of parallel worker processes, one problem folder per worker",
+    )
+    parser.add_argument(
         "--sobol-init",
         action="store_true",
         dest="sobol_initialization",
@@ -576,6 +693,8 @@ if __name__ == "__main__":
     es_config = config_from_args(cli_args)
     if es_config.selection_mode == "comma" and es_config.offspring_count < es_config.parent_count:
         raise SystemExit("--offspring must be >= --parents for comma selection")
+    if cli_args.workers < 1:
+        raise SystemExit("--workers must be at least 1")
     experiment_dir = prepare_experiment_dir(es_config, data_root=cli_args.data_root)
     print(f"experiment folder: {experiment_dir}")
     for dimension in cli_args.dimensions:
@@ -586,6 +705,7 @@ if __name__ == "__main__":
             problem_ids=cli_args.problems,
             instance_ids=cli_args.instances,
             output_root=experiment_dir,
+            workers=cli_args.workers,
         )
         for problem_id, instance_results in experiment_results.items():
             print_problem_summary(
