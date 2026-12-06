@@ -4,12 +4,14 @@ import argparse
 import json
 import math
 import os
+import warnings
 from dataclasses import asdict
 from datetime import datetime
 from importlib.metadata import version as package_version
 from typing import Callable, Literal, Sequence
 
 import numpy as np
+from scipy.stats import qmc
 # you need to install this package `ioh`. Please see documentations here: 
 # https://iohprofiler.github.io/IOHexp/ and
 # https://pypi.org/project/ioh/
@@ -33,6 +35,29 @@ PROBLEM_IDS = range(1,25)
 StepSizeMode = Literal["global", "individual", "correlated"]
 RecombinationMode = Literal["intermediary", "discrete"]
 SelectionMode = Literal["comma", "plus"]
+
+
+def _sobol_initial_positions(
+    rng: np.random.Generator,
+    dimension: int,
+    pop_size: int,
+) -> np.ndarray:
+    """Scrambled Sobol points scaled to the search-space bounds.
+
+    Owen scrambling, seeded by the algorithm's rng, keeps the points
+    reproducible per instance while randomizing away the deterministic
+    imbalance the first n points of a Sobol sequence have whenever n is not a
+    power of two, so scipy's balance warning is suppressed here.
+    """
+    sampler = qmc.Sobol(d=dimension, scramble=True, seed=rng)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=".*balance properties of Sobol.*",
+            category=UserWarning,
+        )
+        unit_points = sampler.random(pop_size)
+    return SEARCH_SPACE_MIN + unit_points * (SEARCH_SPACE_MAX - SEARCH_SPACE_MIN)
 
 
 class EvolutionStrategy:
@@ -78,11 +103,16 @@ class EvolutionStrategy:
         max_evaluations: int,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, int]:
         pop_size = self.config.parent_count
-        positions = self.rng.uniform(
-            SEARCH_SPACE_MIN,
-            SEARCH_SPACE_MAX,
-            size=(pop_size, self.problem_dimension),
-        )
+        if self.config.sobol_initialization:
+            positions = _sobol_initial_positions(
+                self.rng, self.problem_dimension, pop_size
+            )
+        else:
+            positions = self.rng.uniform(
+                SEARCH_SPACE_MIN,
+                SEARCH_SPACE_MAX,
+                size=(pop_size, self.problem_dimension),
+            )
 
         if self.config.step_size_mode == "global":
             step_sizes = np.full((pop_size, 1), self.config.initial_step_size, dtype=float)
@@ -518,6 +548,12 @@ def build_cli_parser() -> argparse.ArgumentParser:
         default="intermediary",
     )
     parser.add_argument("--initial-step-size", type=float, default=1.0)
+    parser.add_argument(
+        "--sobol-init",
+        action="store_true",
+        dest="sobol_initialization",
+        help="initialize the parent population from a scrambled Sobol sequence",
+    )
     return parser
 
 
@@ -530,6 +566,7 @@ def config_from_args(args: argparse.Namespace) -> EvolutionStrategyConfig:
         recombination_mode=args.recombination_mode,
         selection_mode=args.selection_mode,
         initial_step_size=args.initial_step_size,
+        sobol_initialization=args.sobol_initialization,
         seed=seed,
     )
 

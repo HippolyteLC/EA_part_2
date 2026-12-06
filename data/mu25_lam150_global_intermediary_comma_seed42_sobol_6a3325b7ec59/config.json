@@ -1,0 +1,25 @@
+{
+  "algorithm_version": "1",
+  "config": {
+    "angle_learning_rate": 0.08726646259971647,
+    "global_learning_rate": null,
+    "global_recombination": true,
+    "initial_step_size": 1.0,
+    "local_learning_rate": null,
+    "offspring_count": 150,
+    "parent_count": 25,
+    "recombination_mode": "intermediary",
+    "recombine_angles": false,
+    "recombine_step_sizes_intermediary": true,
+    "rotation_factor": 1.0,
+    "seed": 42,
+    "selection_mode": "comma",
+    "single_step_learning_rate": null,
+    "sobol_initialization": true,
+    "step_size_mode": "global"
+  },
+  "created": "2026-12-06T16:30:40",
+  "hash": "6a3325b7ec59",
+  "ioh_version": "0.4.2",
+  "numpy_version": "2.4.6"
+}

@@ -31,23 +31,33 @@ class EvolutionStrategyConfig:
     single_step_learning_rate: float | None = None
     angle_learning_rate: float = math.pi / 36.0
     rotation_factor: float = 1.0
+    sobol_initialization: bool = False
     seed: int | None = 42
 
 
 def config_label(config: EvolutionStrategyConfig) -> str:
     """Human-readable, abbreviated description of the configuration."""
     seed = "rand" if config.seed is None else str(config.seed)
+    sobol = "_sobol" if config.sobol_initialization else ""
     return (
         f"mu{config.parent_count}_lam{config.offspring_count}"
         f"_{config.step_size_mode}_{config.recombination_mode}"
-        f"_{config.selection_mode}_seed{seed}"
+        f"_{config.selection_mode}_seed{seed}{sobol}"
     )
 
 
 def config_hash(config: EvolutionStrategyConfig) -> str:
-    """Deterministic 12-hex-character hash of the configuration and algorithm version."""
+    """Deterministic 12-hex-character hash of the configuration and algorithm version.
+
+    sobol_initialization is excluded while it is off so that configurations
+    created before the flag existed keep their hash (and experiment folders
+    stay resumable); enabling it yields a new hash and folder.
+    """
+    config_dict = asdict(config)
+    if not config_dict.get("sobol_initialization", False):
+        config_dict.pop("sobol_initialization", None)
     payload = json.dumps(
-        {"algorithm_version": ALGORITHM_VERSION, "config": asdict(config)},
+        {"algorithm_version": ALGORITHM_VERSION, "config": config_dict},
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]

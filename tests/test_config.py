@@ -23,3 +23,11 @@ def test_config_label_includes_key_parameters():
     assert config_label(EvolutionStrategyConfig()) == (
         "mu15_lam100_individual_intermediary_comma_seed42"
     )
+
+
+def test_sobol_flag_reflected_in_label_and_hash():
+    plain = EvolutionStrategyConfig()
+    sobol = EvolutionStrategyConfig(sobol_initialization=True)
+    assert "_sobol" not in config_label(plain)
+    assert config_label(sobol).endswith("_sobol")
+    assert config_hash(sobol) != config_hash(plain)

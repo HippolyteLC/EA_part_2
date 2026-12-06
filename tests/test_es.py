@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import os
+import warnings
 
 import numpy as np
 import pytest
@@ -9,6 +10,8 @@ import pytest
 import ES
 from config import ALGORITHM_VERSION, EvolutionStrategyConfig, config_hash
 from ES import (
+    SEARCH_SPACE_MAX,
+    SEARCH_SPACE_MIN,
     EvolutionStrategy,
     config_from_args,
     prepare_experiment_dir,
@@ -19,6 +22,10 @@ from ES import (
 def make_es(dimension: int, **overrides) -> EvolutionStrategy:
     config = EvolutionStrategyConfig(step_size_mode="correlated", **overrides)
     return EvolutionStrategy(dimension, config)
+
+
+def _quadratic(position: np.ndarray) -> float:
+    return float(np.sum(np.asarray(position) ** 2))
 
 
 def test_rotation_rotates_first_pair_by_given_angle():
@@ -72,12 +79,14 @@ def test_config_from_args_maps_none_seed():
         selection_mode="comma",
         recombination_mode="intermediary",
         initial_step_size=0.5,
+        sobol_initialization=False,
         seed="none",
     )
     config = config_from_args(args)
     assert config.seed is None
     assert config.parent_count == 20
     assert config.initial_step_size == 0.5
+    assert config.sobol_initialization is False
 
 
 def test_prepare_experiment_dir_creates_manifest_once(tmp_path):
@@ -135,3 +144,60 @@ def test_run_bbob_experiment_skips_existing_problem_folders(tmp_path, monkeypatc
     )
     assert second_results == {}
     assert dat_files[0].read_bytes() == first_bytes
+
+
+def test_sobol_initialization_reproducible_and_in_bounds():
+    config = EvolutionStrategyConfig(sobol_initialization=True, parent_count=15)
+    positions, _, _, _, used = EvolutionStrategy(
+        3, config, rng_seed=[42, 1]
+    )._initialize_population(_quadratic, 10_000)
+    repeat_positions, _, _, _, _ = EvolutionStrategy(
+        3, config, rng_seed=[42, 1]
+    )._initialize_population(_quadratic, 10_000)
+    other_positions, _, _, _, _ = EvolutionStrategy(
+        3, config, rng_seed=[42, 2]
+    )._initialize_population(_quadratic, 10_000)
+
+    assert positions.shape == (15, 3)
+    assert np.all(positions >= SEARCH_SPACE_MIN)
+    assert np.all(positions < SEARCH_SPACE_MAX)
+    assert used == 15
+    assert np.array_equal(positions, repeat_positions)
+    assert not np.array_equal(positions, other_positions)
+
+
+def test_sobol_initialization_differs_from_uniform():
+    sobol_positions, _, _, _, _ = EvolutionStrategy(
+        3, EvolutionStrategyConfig(sobol_initialization=True), rng_seed=[42, 1]
+    )._initialize_population(_quadratic, 10_000)
+    uniform_positions, _, _, _, _ = EvolutionStrategy(
+        3, EvolutionStrategyConfig(), rng_seed=[42, 1]
+    )._initialize_population(_quadratic, 10_000)
+    assert not np.array_equal(sobol_positions, uniform_positions)
+
+
+def test_sobol_initialization_suppresses_balance_warning():
+    config = EvolutionStrategyConfig(sobol_initialization=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        EvolutionStrategy(3, config, rng_seed=[42, 1])._initialize_population(
+            _quadratic, 10_000
+        )
+    assert not any(issubclass(w.category, UserWarning) for w in caught)
+
+
+def test_run_bbob_experiment_with_sobol_initialization(tmp_path, monkeypatch):
+    monkeypatch.setattr(ES, "EVALUATIONS_PER_DIMENSION", 200)
+    config = EvolutionStrategyConfig(
+        parent_count=2, offspring_count=4, seed=1, sobol_initialization=True
+    )
+    results = run_bbob_experiment(
+        problem_dimension=2,
+        es_config=config,
+        problem_ids=[1],
+        instance_ids=[1, 2],
+        output_root=str(tmp_path),
+    )
+    assert set(results) == {1}
+    assert [len(instances) for instances in results.values()] == [2]
+    assert list((tmp_path / "problem_1_dim_2").rglob("*.dat"))
