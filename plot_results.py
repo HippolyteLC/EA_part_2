@@ -323,7 +323,7 @@ def plot_ecdf(plt, stats: DimensionStats, out_dir: str) -> str:
     ax.set_xscale("log")
     ax.set_xlabel("Evaluations / dimension")
     ax.set_ylabel("Fraction solved")
-    ax.set_title(f"BBOB ECDF — f1–f24, 25 instances, n = {stats.dimension}")
+    ax.set_title(f"BBOB ECDF — F1–F24, 25 instances, n = {stats.dimension}")
     ax.grid(True, which="both", alpha=0.3)
     ax.legend(loc="lower right", fontsize=9)
     fig.tight_layout()
@@ -379,7 +379,7 @@ def plot_ert_grid(plt, problems: list[ProblemData], targets: np.ndarray, out_dir
             ax.set_visible(False)
             continue
         function_name = next(iter(group.values())).function_name
-        ax.set_title(f"f{problem_id} {function_name}".strip(), fontsize=9)
+        ax.set_title(f"F{problem_id} {function_name}".strip(), fontsize=9)
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.grid(True, which="both", alpha=0.3)
@@ -421,8 +421,8 @@ def plot_ert_grid(plt, problems: list[ProblemData], targets: np.ndarray, out_dir
         plt.Line2D([], [], color=dim_color[dimension], label=f"n = {dimension}")
         for dimension in dimensions
     ]
-    fig.suptitle("ERT per problem — BBOB f1–f24, 25 instances", fontsize=14)
-    fig.legend(handles=legend_handles, loc="outside upper center", ncol=len(dimensions))
+    fig.suptitle("ERT per problem — BBOB F1–F24, 25 instances", fontsize=14)
+    fig.legend(handles=legend_handles, loc="outside center right")
     path = os.path.join(out_dir, "ert_grid.png")
     fig.savefig(path, dpi=150)
     plt.close(fig)

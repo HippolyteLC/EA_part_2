@@ -26,7 +26,7 @@ class EvolutionStrategyConfig:
     single_step_learning_rate: float | None = None
     angle_learning_rate: float = math.pi / 36.0
     rotation_factor: float = 1.0
-    seed: int | None = None
+    seed: int | None = 42
 
 
 @dataclass
