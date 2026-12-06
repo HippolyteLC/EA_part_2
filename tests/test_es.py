@@ -1,0 +1,137 @@
+import argparse
+import json
+import math
+import os
+
+import numpy as np
+import pytest
+
+import ES
+from config import ALGORITHM_VERSION, EvolutionStrategyConfig, config_hash
+from ES import (
+    EvolutionStrategy,
+    config_from_args,
+    prepare_experiment_dir,
+    run_bbob_experiment,
+)
+
+
+def make_es(dimension: int, **overrides) -> EvolutionStrategy:
+    config = EvolutionStrategyConfig(step_size_mode="correlated", **overrides)
+    return EvolutionStrategy(dimension, config)
+
+
+def test_rotation_rotates_first_pair_by_given_angle():
+    es = make_es(2)
+    step = np.array([1.0, 0.0])
+    rotated = es._apply_correlated_rotation(step.copy(), np.array([math.pi / 2]))
+    assert np.allclose(rotated, np.array([0.0, 1.0]))
+
+
+def test_rotation_uses_canonical_pair_order():
+    es = make_es(3)
+    step = np.array([1.0, 2.0, 3.0])
+    half_pi = math.pi / 2
+    # angle order: (0,1), (0,2), (1,2)
+    rotated = es._apply_correlated_rotation(step.copy(), np.array([half_pi, 0.0, 0.0]))
+    assert np.allclose(rotated, np.array([-2.0, 1.0, 3.0]))
+    rotated = es._apply_correlated_rotation(step.copy(), np.array([0.0, half_pi, 0.0]))
+    assert np.allclose(rotated, np.array([-3.0, 2.0, 1.0]))
+    rotated = es._apply_correlated_rotation(step.copy(), np.array([0.0, 0.0, half_pi]))
+    assert np.allclose(rotated, np.array([1.0, -3.0, 2.0]))
+
+
+def test_rotation_with_zero_angles_is_identity():
+    es = make_es(5)
+    step = np.array([1.0, -2.0, 3.0, 0.5, -1.5])
+    rotated = es._apply_correlated_rotation(step.copy(), np.zeros(10))
+    assert np.allclose(rotated, step)
+
+
+def test_rng_seed_derives_independent_deterministic_streams():
+    config = EvolutionStrategyConfig(seed=42)
+    first = EvolutionStrategy(2, config, rng_seed=[42, 1])
+    second = EvolutionStrategy(2, config, rng_seed=[42, 1])
+    other = EvolutionStrategy(2, config, rng_seed=[42, 2])
+    assert np.array_equal(first.rng.uniform(-5, 5, 4), second.rng.uniform(-5, 5, 4))
+    assert not np.array_equal(first.rng.uniform(-5, 5, 4), other.rng.uniform(-5, 5, 4))
+
+
+def test_rng_seed_defaults_to_config_seed():
+    config = EvolutionStrategyConfig(seed=42)
+    default_es = EvolutionStrategy(2, config)
+    reference = np.random.default_rng(42).uniform(-5, 5, 4)
+    assert np.array_equal(default_es.rng.uniform(-5, 5, 4), reference)
+
+
+def test_config_from_args_maps_none_seed():
+    args = argparse.Namespace(
+        parents=20,
+        offspring=100,
+        step_size_mode="individual",
+        selection_mode="comma",
+        recombination_mode="intermediary",
+        initial_step_size=0.5,
+        seed="none",
+    )
+    config = config_from_args(args)
+    assert config.seed is None
+    assert config.parent_count == 20
+    assert config.initial_step_size == 0.5
+
+
+def test_prepare_experiment_dir_creates_manifest_once(tmp_path):
+    config = EvolutionStrategyConfig()
+    experiment_dir = prepare_experiment_dir(config, data_root=str(tmp_path))
+    assert os.path.basename(experiment_dir) == (
+        "mu15_lam100_individual_intermediary_comma_seed42_" + config_hash(config)
+    )
+    manifest_path = os.path.join(experiment_dir, "config.json")
+    with open(manifest_path, encoding="utf-8") as manifest_file:
+        manifest = json.load(manifest_file)
+    assert manifest["hash"] == config_hash(config)
+    assert manifest["algorithm_version"] == ALGORITHM_VERSION
+    assert manifest["config"]["parent_count"] == 15
+    created = manifest["created"]
+    assert prepare_experiment_dir(config, data_root=str(tmp_path)) == experiment_dir
+    with open(manifest_path, encoding="utf-8") as manifest_file:
+        assert json.load(manifest_file)["created"] == created
+
+
+def test_prepare_experiment_dir_rejects_conflicting_manifest(tmp_path):
+    config = EvolutionStrategyConfig()
+    experiment_dir = prepare_experiment_dir(config, data_root=str(tmp_path))
+    manifest_path = os.path.join(experiment_dir, "config.json")
+    with open(manifest_path, encoding="utf-8") as manifest_file:
+        manifest = json.load(manifest_file)
+    manifest["hash"] = "deadbeefdead"
+    with open(manifest_path, "w", encoding="utf-8") as manifest_file:
+        json.dump(manifest, manifest_file)
+    with pytest.raises(RuntimeError):
+        prepare_experiment_dir(config, data_root=str(tmp_path))
+
+
+def test_run_bbob_experiment_skips_existing_problem_folders(tmp_path, monkeypatch):
+    monkeypatch.setattr(ES, "EVALUATIONS_PER_DIMENSION", 200)
+    config = EvolutionStrategyConfig(parent_count=2, offspring_count=4, seed=1)
+    run_bbob_experiment(
+        problem_dimension=2,
+        es_config=config,
+        problem_ids=[1],
+        instance_ids=[1, 2],
+        output_root=str(tmp_path),
+    )
+    problem_dir = tmp_path / "problem_1_dim_2"
+    assert problem_dir.is_dir()
+    dat_files = list(problem_dir.rglob("*.dat"))
+    assert len(dat_files) == 1
+    first_bytes = dat_files[0].read_bytes()
+    second_results = run_bbob_experiment(
+        problem_dimension=2,
+        es_config=config,
+        problem_ids=[1],
+        instance_ids=[1, 2],
+        output_root=str(tmp_path),
+    )
+    assert second_results == {}
+    assert dat_files[0].read_bytes() == first_bytes

@@ -1,0 +1,10 @@
+Follow-up ideas.
+1. can maybe add the $(\mu, (or +) \lambda)$ in the plots based on the config.json? 
+2. can maybe also explore 1+1 approach with 1/5 success rule; how does it fare compared to 
+individual step sizes or correlated step sizes? Exogenous control of the step size; faster than 
+self-adaptation; not much faster than single step size variant. 
+3. remove redundant code
+4. make the CMA algorithm more efficient (currently extremely slow)
+5. introduce PCA or some dimension reduction to improve performance? 
+6. introduce sobol sampling for initializing the population (more even coverage of the search space)?
+ 
