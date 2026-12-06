@@ -393,21 +393,32 @@ def studentnumber1_studentnumber2_ES(problem):
 
 
 def run_single_problem_instance(
-    problem,
+    problem_id: int,
     instance_id: int,
     problem_dimension: int,
     es_class: type[EvolutionStrategy],
     es_config: EvolutionStrategyConfig,
     max_evaluations: int | None = None,
+    problem_logger: logger.Analyzer | None = None,
 ) -> OptimizationResult:
-    """Run a single ES optimization on a specific BBOB problem instance attached to an IOH logger.
+    """Run a single ES optimization on a fresh BBOB problem instance.
 
-    Sets the problem instance, executes the ES optimizer within the evaluation
-    budget, and resets the problem state before returning the optimization result.
-    Each instance gets its own random stream derived from (config.seed,
-    instance_id) so runs are independent yet reproducible.
+    A new problem object is constructed per instance because ``set_instance``
+    on an existing problem does not reconfigure the BBOB transformations in
+    ioh 0.4.2, so only a freshly created problem carries this instance's
+    objective and optimum. The IOH logger, when given, is attached to the
+    fresh problem. Each instance gets its own random stream derived from
+    (config.seed, instance_id) so runs are independent yet reproducible.
     """
-    problem.set_instance(instance_id)
+    problem = get_problem(
+        fid=problem_id,
+        dimension=problem_dimension,
+        instance=instance_id,
+        problem_class=ProblemClass.BBOB,
+    )
+    if problem_logger is not None:
+        problem.attach_logger(problem_logger)
+    optimal_value = float(problem.optimum.y)
 
     rng_seed = None if es_config.seed is None else [es_config.seed, instance_id]
     optimizer = es_class(
@@ -419,6 +430,7 @@ def run_single_problem_instance(
         objective_function=problem,
         max_evaluations=max_evaluations,
     )
+    result.optimal_value = optimal_value
     problem.reset()
     return result
 
@@ -488,34 +500,27 @@ def _run_problem_folder(
     are executed sequentially, matching the serial execution order.
     """
     problem_run_folder = f"problem_{task.problem_id}_dim_{task.problem_dimension}"
-    problem = get_problem(
-        fid=task.problem_id,
-        dimension=task.problem_dimension,
-        instance=task.instance_ids[0],
-        problem_class=ProblemClass.BBOB,
-    )
     problem_logger = logger.Analyzer(
         root=task.output_root,
         folder_name=problem_run_folder,
         algorithm_name=task.algorithm_name,
         algorithm_info=task.algorithm_info,
     )
-    problem.attach_logger(problem_logger)
 
     instance_results: list[OptimizationResult] = []
     for instance_id in task.instance_ids:
         instance_results.append(
             run_single_problem_instance(
-                problem=problem,
+                problem_id=task.problem_id,
                 instance_id=instance_id,
                 problem_dimension=task.problem_dimension,
                 es_class=task.es_class,
                 es_config=task.es_config,
                 max_evaluations=task.budget,
+                problem_logger=problem_logger,
             )
         )
 
-    problem.reset()
     problem_logger.close()
     return task.problem_id, instance_results
 
@@ -534,10 +539,11 @@ def run_bbob_experiment(
     """Run the ES algorithm across all specified BBOB problems and 25 instances with IOH logging.
 
     Creates a dedicated IOHanalyzer run folder per problem ID so all instances of
-    a problem are recorded together, resets each problem after its instances finish,
-    and returns all instance results keyed by problem ID. Problem folders that
-    already exist under output_root are skipped entirely, so re-invocations
-    resume an experiment instead of appending duplicate runs.
+    a problem are recorded together; each instance runs on a freshly constructed
+    problem object (see run_single_problem_instance) and returns all instance
+    results keyed by problem ID. Problem folders that already exist under
+    output_root are skipped entirely, so re-invocations resume an experiment
+    instead of appending duplicate runs.
 
     With workers > 1 the pending problem folders are distributed over a process
     pool, one folder per task, so each worker process writes to its own folder.
@@ -586,39 +592,21 @@ def run_bbob_experiment(
     }
 
 
-def compute_instance_optimum_error(
-    problem_id: int,
-    instance_id: int,
-    dimension: int,
-    best_fitness: float,
-) -> float:
-    """Compute the non-negative objective error against the known BBOB optimum for an instance."""
-    reference_problem = get_problem(
-        fid=problem_id,
-        dimension=dimension,
-        instance=instance_id,
-        problem_class=ProblemClass.BBOB,
-    )
-    optimal_value = float(reference_problem.optimum.y)
-    return max(0.0, best_fitness - optimal_value)
-
-
 def print_problem_summary(
     problem_id: int,
     dimension: int,
     instance_results: list[OptimizationResult],
-    instance_ids: Sequence[int] = INSTANCE_IDS,
 ) -> None:
     """Print formatted mean and standard deviation of optimum error across instances for a problem."""
+    if any(result.optimal_value is None for result in instance_results):
+        raise ValueError(
+            "instance results are missing optimal_value; "
+            "they must come from run_single_problem_instance"
+        )
     errors = np.array(
         [
-            compute_instance_optimum_error(
-                problem_id=problem_id,
-                instance_id=instance_id,
-                dimension=dimension,
-                best_fitness=result.best_fitness,
-            )
-            for instance_id, result in zip(instance_ids, instance_results)
+            max(0.0, result.best_fitness - result.optimal_value)
+            for result in instance_results
         ],
         dtype=float,
     )
@@ -712,6 +700,5 @@ if __name__ == "__main__":
                 problem_id=problem_id,
                 dimension=dimension,
                 instance_results=instance_results,
-                instance_ids=cli_args.instances,
             )
         print()

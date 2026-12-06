@@ -13,7 +13,7 @@ StepSizeMode = Literal["global", "individual", "correlated"]
 RecombinationMode = Literal["intermediary", "discrete"]
 SelectionMode = Literal["comma", "plus"]
 
-ALGORITHM_VERSION = "2"
+ALGORITHM_VERSION = "3"
 
 @dataclass
 class EvolutionStrategyConfig:
@@ -73,3 +73,4 @@ class OptimizationResult:
     best_solution: np.ndarray
     best_fitness: float
     evaluations_used: int
+    optimal_value: float | None = None

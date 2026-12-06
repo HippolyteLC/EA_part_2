@@ -6,9 +6,15 @@ import warnings
 
 import numpy as np
 import pytest
+from ioh import ProblemClass, get_problem
 
 import ES
-from config import ALGORITHM_VERSION, EvolutionStrategyConfig, config_hash
+from config import (
+    ALGORITHM_VERSION,
+    EvolutionStrategyConfig,
+    OptimizationResult,
+    config_hash,
+)
 from ES import (
     SEARCH_SPACE_MAX,
     SEARCH_SPACE_MIN,
@@ -16,6 +22,7 @@ from ES import (
     config_from_args,
     prepare_experiment_dir,
     run_bbob_experiment,
+    run_single_problem_instance,
 )
 
 
@@ -144,6 +151,51 @@ def test_run_bbob_experiment_skips_existing_problem_folders(tmp_path, monkeypatc
     )
     assert second_results == {}
     assert dat_files[0].read_bytes() == first_bytes
+
+
+def test_instances_run_on_distinct_fresh_problems(tmp_path, monkeypatch):
+    monkeypatch.setattr(ES, "EVALUATIONS_PER_DIMENSION", 200)
+    config = EvolutionStrategyConfig(parent_count=2, offspring_count=4, seed=1)
+    results = run_bbob_experiment(
+        problem_dimension=2,
+        es_config=config,
+        problem_ids=[1],
+        instance_ids=[1, 2],
+        output_root=str(tmp_path),
+    )
+    reference_optima = {
+        instance_id: float(
+            get_problem(
+                fid=1, dimension=2, instance=instance_id, problem_class=ProblemClass.BBOB
+            ).optimum.y
+        )
+        for instance_id in (1, 2)
+    }
+    assert reference_optima[1] != reference_optima[2]
+    for instance_id, result in zip((1, 2), results[1]):
+        assert result.optimal_value == reference_optima[instance_id]
+
+
+def test_print_problem_summary_uses_stored_optimal_value(capsys):
+    result = OptimizationResult(
+        best_solution=np.zeros(2),
+        best_fitness=10.5,
+        evaluations_used=5,
+        optimal_value=0.25,
+    )
+    ES.print_problem_summary(problem_id=1, dimension=2, instance_results=[result])
+    captured = capsys.readouterr()
+    assert "1.025000e+01" in captured.out
+
+
+def test_print_problem_summary_requires_optimal_value():
+    result = OptimizationResult(
+        best_solution=np.zeros(2), best_fitness=1.0, evaluations_used=1
+    )
+    with pytest.raises(ValueError):
+        ES.print_problem_summary(
+            problem_id=1, dimension=2, instance_results=[result]
+        )
 
 
 def test_sobol_initialization_reproducible_and_in_bounds():
