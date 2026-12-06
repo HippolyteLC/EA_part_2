@@ -1,16 +1,27 @@
 from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from dataclasses import asdict
+from datetime import datetime
+from importlib.metadata import version as package_version
+from typing import Callable, Literal, Sequence
+
 import numpy as np
 # you need to install this package `ioh`. Please see documentations here: 
 # https://iohprofiler.github.io/IOHexp/ and
 # https://pypi.org/project/ioh/
 from ioh import get_problem, logger, ProblemClass
 
-import math
-
-from typing import Callable, Literal
-import math
-import numpy as np
-from config import EvolutionStrategyConfig, OptimizationResult
+from config import (
+    ALGORITHM_VERSION,
+    EvolutionStrategyConfig,
+    OptimizationResult,
+    config_hash,
+    experiment_dirname,
+)
 
 SEARCH_SPACE_MIN: float = -5.0
 SEARCH_SPACE_MAX: float = 5.0
@@ -27,7 +38,12 @@ SelectionMode = Literal["comma", "plus"]
 class EvolutionStrategy:
     """Self-adaptive Evolution Strategy for continuous black-box minimization."""
 
-    def __init__(self, problem_dimension: int, config: EvolutionStrategyConfig) -> None:
+    def __init__(
+        self,
+        problem_dimension: int,
+        config: EvolutionStrategyConfig,
+        rng_seed: int | Sequence[int] | None = None,
+    ) -> None:
         if problem_dimension < 1:
             raise ValueError("problem_dimension must be at least 1.")
         if config.offspring_count < 1:
@@ -37,7 +53,7 @@ class EvolutionStrategy:
 
         self.problem_dimension = problem_dimension
         self.config = config
-        self.rng = np.random.default_rng(config.seed)
+        self.rng = np.random.default_rng(config.seed if rng_seed is None else rng_seed)
 
         self.angle_count = problem_dimension * (problem_dimension - 1) // 2
         self.single_learning_rate = (
@@ -122,11 +138,9 @@ class EvolutionStrategy:
         offspring_angles: np.ndarray,
     ) -> np.ndarray:
         rotated_step = uncorrelated_step.copy()
-        angle_index = self.angle_count - 1
-        for k in range(1, self.problem_dimension):
-            idx_low = self.problem_dimension - k
-            idx_high = self.problem_dimension - 1
-            for _ in range(k):
+        angle_index = 0
+        for idx_low in range(self.problem_dimension - 1):
+            for idx_high in range(idx_low + 1, self.problem_dimension):
                 angle = offspring_angles[angle_index] * self.config.rotation_factor
                 cos_a = math.cos(angle)
                 sin_a = math.sin(angle)
@@ -134,8 +148,7 @@ class EvolutionStrategy:
                 val_high = rotated_step[idx_high]
                 rotated_step[idx_high] = val_low * sin_a + val_high * cos_a
                 rotated_step[idx_low] = val_low * cos_a - val_high * sin_a
-                idx_high -= 1
-                angle_index -= 1
+                angle_index += 1
         return rotated_step
 
     def _generate_offspring(
@@ -311,12 +324,16 @@ def run_single_problem_instance(
 
     Sets the problem instance, executes the ES optimizer within the evaluation
     budget, and resets the problem state before returning the optimization result.
+    Each instance gets its own random stream derived from (config.seed,
+    instance_id) so runs are independent yet reproducible.
     """
     problem.set_instance(instance_id)
 
+    rng_seed = None if es_config.seed is None else [es_config.seed, instance_id]
     optimizer = es_class(
         problem_dimension=problem_dimension,
         config=es_config,
+        rng_seed=rng_seed,
     )
     result = optimizer.optimize(
         objective_function=problem,
@@ -324,6 +341,47 @@ def run_single_problem_instance(
     )
     problem.reset()
     return result
+
+
+def prepare_experiment_dir(
+    es_config: EvolutionStrategyConfig, data_root: str = "data"
+) -> str:
+    """Create or verify the experiment folder for this configuration and return its path.
+
+    The folder name is a readable config label plus a hash of the configuration
+    and algorithm version. A config.json manifest records the exact parameters;
+    on re-invocation the existing manifest is verified and a mismatch raises
+    RuntimeError so different configurations can never silently share a folder.
+    """
+    experiment_dir = os.path.join(data_root, experiment_dirname(es_config))
+    manifest_path = os.path.join(experiment_dir, "config.json")
+    manifest = {
+        "hash": config_hash(es_config),
+        "algorithm_version": ALGORITHM_VERSION,
+        "config": asdict(es_config),
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "numpy_version": np.__version__,
+        "ioh_version": package_version("ioh"),
+    }
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as manifest_file:
+                existing_manifest = json.load(manifest_file)
+        except (OSError, json.JSONDecodeError) as error:
+            raise RuntimeError(
+                f"unreadable experiment manifest {manifest_path}: {error}"
+            ) from error
+        if existing_manifest.get("hash") != manifest["hash"]:
+            raise RuntimeError(
+                f"{experiment_dir}: existing manifest belongs to another "
+                f"configuration (hash {existing_manifest.get('hash')}); "
+                "refusing to mix runs in one folder"
+            )
+    else:
+        os.makedirs(experiment_dir, exist_ok=True)
+        with open(manifest_path, "w", encoding="utf-8") as manifest_file:
+            json.dump(manifest, manifest_file, indent=2, sort_keys=True)
+    return experiment_dir
 
 
 def run_bbob_experiment(
@@ -340,24 +398,31 @@ def run_bbob_experiment(
 
     Creates a dedicated IOHanalyzer run folder per problem ID so all instances of
     a problem are recorded together, resets each problem after its instances finish,
-    and returns all instance results keyed by problem ID.
+    and returns all instance results keyed by problem ID. Problem folders that
+    already exist under output_root are skipped entirely, so re-invocations
+    resume an experiment instead of appending duplicate runs.
     """
     experiment_results: dict[int, list[OptimizationResult]] = {}
     budget = EVALUATIONS_PER_DIMENSION * problem_dimension
+    experiment_info = f"{algorithm_info} | {experiment_dirname(es_config)}"
 
     for problem_id in problem_ids:
+        problem_run_folder = f"problem_{problem_id}_dim_{problem_dimension}"
+        problem_dir = os.path.join(output_root, problem_run_folder)
+        if os.path.isdir(problem_dir):
+            print(f"skipping existing {problem_dir}")
+            continue
         problem = get_problem(
             fid=problem_id,
             dimension=problem_dimension,
             instance=instance_ids[0],
             problem_class=ProblemClass.BBOB,
         )
-        problem_run_folder = f"problem_{problem_id}_dim_{problem_dimension}"
         problem_logger = logger.Analyzer(
             root=output_root,
             folder_name=problem_run_folder,
             algorithm_name=algorithm_name,
-            algorithm_info=algorithm_info,
+            algorithm_info=experiment_info,
         )
         problem.attach_logger(problem_logger)
 
@@ -401,6 +466,7 @@ def print_problem_summary(
     problem_id: int,
     dimension: int,
     instance_results: list[OptimizationResult],
+    instance_ids: Sequence[int] = INSTANCE_IDS,
 ) -> None:
     """Print formatted mean and standard deviation of optimum error across instances for a problem."""
     errors = np.array(
@@ -411,7 +477,7 @@ def print_problem_summary(
                 dimension=dimension,
                 best_fitness=result.best_fitness,
             )
-            for instance_id, result in zip(INSTANCE_IDS, instance_results)
+            for instance_id, result in zip(instance_ids, instance_results)
         ],
         dtype=float,
     )
@@ -423,20 +489,72 @@ def print_problem_summary(
     )
 
 
+def build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run the evolution strategy on BBOB with IOH logging."
+    )
+    parser.add_argument(
+        "--data-root", default="data", help="root folder for experiment directories"
+    )
+    parser.add_argument("--dimensions", type=int, nargs="+", default=list(DIMENSIONS))
+    parser.add_argument("--problems", type=int, nargs="+", default=list(PROBLEM_IDS))
+    parser.add_argument("--instances", type=int, nargs="+", default=list(INSTANCE_IDS))
+    parser.add_argument(
+        "--seed", default="42", help="base RNG seed, or 'none' for unseeded runs"
+    )
+    parser.add_argument("--parents", type=int, default=15)
+    parser.add_argument("--offspring", type=int, default=100)
+    parser.add_argument(
+        "--step-size-mode",
+        choices=("global", "individual", "correlated"),
+        default="individual",
+    )
+    parser.add_argument(
+        "--selection-mode", choices=("comma", "plus"), default="comma"
+    )
+    parser.add_argument(
+        "--recombination-mode",
+        choices=("intermediary", "discrete"),
+        default="intermediary",
+    )
+    parser.add_argument("--initial-step-size", type=float, default=1.0)
+    return parser
+
+
+def config_from_args(args: argparse.Namespace) -> EvolutionStrategyConfig:
+    seed = None if str(args.seed).lower() == "none" else int(args.seed)
+    return EvolutionStrategyConfig(
+        parent_count=args.parents,
+        offspring_count=args.offspring,
+        step_size_mode=args.step_size_mode,
+        recombination_mode=args.recombination_mode,
+        selection_mode=args.selection_mode,
+        initial_step_size=args.initial_step_size,
+        seed=seed,
+    )
+
+
 if __name__ == "__main__":
-    es_config = EvolutionStrategyConfig()
-    for dimension in DIMENSIONS:
+    cli_args = build_cli_parser().parse_args()
+    es_config = config_from_args(cli_args)
+    if es_config.selection_mode == "comma" and es_config.offspring_count < es_config.parent_count:
+        raise SystemExit("--offspring must be >= --parents for comma selection")
+    experiment_dir = prepare_experiment_dir(es_config, data_root=cli_args.data_root)
+    print(f"experiment folder: {experiment_dir}")
+    for dimension in cli_args.dimensions:
         print(f"=== Starting BBOB experiment for dimension n = {dimension} ===")
         experiment_results = run_bbob_experiment(
             problem_dimension=dimension,
             es_config=es_config,
-            problem_ids=PROBLEM_IDS,
-            instance_ids=INSTANCE_IDS,
+            problem_ids=cli_args.problems,
+            instance_ids=cli_args.instances,
+            output_root=experiment_dir,
         )
         for problem_id, instance_results in experiment_results.items():
             print_problem_summary(
                 problem_id=problem_id,
                 dimension=dimension,
                 instance_results=instance_results,
+                instance_ids=cli_args.instances,
             )
         print()

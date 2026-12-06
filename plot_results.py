@@ -38,6 +38,7 @@ import numpy as np
 
 EVALS_PER_DIMENSION = 10_000
 INSTANCE_COUNT = 25
+MANIFEST_NAME = "config.json"
 DEFAULT_TARGET_EXPONENTS = np.arange(-40, 11) / 5.0
 SELECTED_TARGET_EXPONENTS = (-40, -20, 0, 10)
 FOLDER_PATTERN = re.compile(r"problem_(\d+)_dim_(\d+)$")
@@ -464,14 +465,106 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--data-dir", default="data", help="IOH log root folder")
-    parser.add_argument("--out-dir", default="plots", help="folder for PNG figures")
+    parser.add_argument(
+        "--out-dir",
+        default="plots",
+        help="root folder for PNG figures; --experiment figures go into a subfolder named after the experiment",
+    )
     parser.add_argument(
         "--targets",
         default=None,
         help="comma-separated target precisions; default COCO grid 10^(k/5), k=-40..10",
     )
     parser.add_argument("--show", action="store_true", help="open figures in windows after saving")
+    parser.add_argument(
+        "--experiment",
+        default=None,
+        help=(
+            "experiment folder name (or unique prefix) under --data-dir containing a "
+            "config.json manifest; default: legacy layout with problem folders "
+            "directly under --data-dir"
+        ),
+    )
+    parser.add_argument(
+        "--list", action="store_true", help="list experiments under --data-dir and exit"
+    )
     return parser.parse_args(argv)
+
+
+def list_experiments(data_dir: str) -> None:
+    """Print one line per experiment folder containing a config.json manifest."""
+    found = False
+    for entry in sorted(os.listdir(data_dir)):
+        manifest_path = os.path.join(data_dir, entry, MANIFEST_NAME)
+        if not os.path.isfile(manifest_path):
+            continue
+        found = True
+        try:
+            with open(manifest_path, encoding="utf-8") as manifest_file:
+                manifest = json.load(manifest_file)
+        except (OSError, json.JSONDecodeError):
+            print(f"{entry}  (unreadable manifest)")
+            continue
+        config_info = manifest.get("config", {})
+        print(
+            f"{entry}  created={manifest.get('created', '?')}  "
+            f"mu={config_info.get('parent_count', '?')} "
+            f"lam={config_info.get('offspring_count', '?')} "
+            f"step={config_info.get('step_size_mode', '?')} "
+            f"sel={config_info.get('selection_mode', '?')} "
+            f"seed={config_info.get('seed', '?')}"
+        )
+    if not found:
+        print(f"no experiments (folders with {MANIFEST_NAME}) found in {data_dir}")
+
+
+def resolve_experiment_dir(data_dir: str, experiment: str) -> tuple[str, list[str]]:
+    """Resolve --experiment to a folder under data_dir and cross-check its manifest.
+
+    Accepts an exact folder name or a unique prefix. Returns the folder path
+    plus manifest warnings; raises SystemExit if nothing or several folders match.
+    """
+    exact_dir = os.path.join(data_dir, experiment)
+    if os.path.isdir(exact_dir):
+        experiment_dir = exact_dir
+    else:
+        prefix_matches = sorted(
+            entry
+            for entry in os.listdir(data_dir)
+            if entry.startswith(experiment)
+            and os.path.isdir(os.path.join(data_dir, entry))
+            and os.path.isfile(os.path.join(data_dir, entry, MANIFEST_NAME))
+        )
+        if len(prefix_matches) == 1:
+            experiment_dir = os.path.join(data_dir, prefix_matches[0])
+        elif not prefix_matches:
+            raise SystemExit(f"no experiment matching '{experiment}' under {data_dir}")
+        else:
+            raise SystemExit(
+                f"ambiguous experiment '{experiment}': matches {prefix_matches}"
+            )
+    warnings: list[str] = []
+    manifest_path = os.path.join(experiment_dir, MANIFEST_NAME)
+    try:
+        with open(manifest_path, encoding="utf-8") as manifest_file:
+            manifest = json.load(manifest_file)
+    except (OSError, json.JSONDecodeError) as error:
+        warnings.append(
+            f"{manifest_path} unreadable ({error}); plotting without manifest"
+        )
+        return experiment_dir, warnings
+    recorded_hash = manifest.get("hash")
+    name_hash = os.path.basename(experiment_dir).rsplit("_", 1)[-1]
+    if recorded_hash and recorded_hash != name_hash:
+        warnings.append(
+            f"manifest hash {recorded_hash} does not match folder name suffix {name_hash}"
+        )
+    print(
+        f"experiment {os.path.basename(experiment_dir)}: "
+        f"created {manifest.get('created', '?')}, "
+        f"algorithm version {manifest.get('algorithm_version', '?')}"
+    )
+    return experiment_dir, warnings
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -480,16 +573,28 @@ def main(argv: list[str] | None = None) -> int:
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    if args.list:
+        list_experiments(args.data_dir)
+        return 0
+
     targets = parse_targets(args.targets)
-    problems, warnings = load_problem_data(args.data_dir)
+    data_dir = args.data_dir
+    manifest_warnings: list[str] = []
+    if args.experiment is not None:
+        data_dir, manifest_warnings = resolve_experiment_dir(args.data_dir, args.experiment)
+    problems, warnings = load_problem_data(data_dir)
+    warnings = manifest_warnings + warnings
     if not problems:
-        print(f"no parsable problem data found in {args.data_dir}", file=sys.stderr)
+        print(f"no parsable problem data found in {data_dir}", file=sys.stderr)
         return 1
     stats_by_dim = build_dimension_stats(problems, targets)
-    os.makedirs(args.out_dir, exist_ok=True)
-    figures = [plot_ecdf(plt, stats, args.out_dir) for stats in stats_by_dim]
-    figures.append(plot_ert(plt, stats_by_dim, args.out_dir))
-    figures.append(plot_ert_grid(plt, problems, targets, args.out_dir))
+    out_dir = args.out_dir
+    if args.experiment is not None:
+        out_dir = os.path.join(out_dir, os.path.basename(os.path.normpath(data_dir)))
+    os.makedirs(out_dir, exist_ok=True)
+    figures = [plot_ecdf(plt, stats, out_dir) for stats in stats_by_dim]
+    figures.append(plot_ert(plt, stats_by_dim, out_dir))
+    figures.append(plot_ert_grid(plt, problems, targets, out_dir))
     print_summary(stats_by_dim, figures, warnings)
     if args.show:
         plt.show()
