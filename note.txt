@@ -11,3 +11,4 @@ space)?
 7. introduce restarts/ Trust region (might be too much tweaking of the ES algorithm though).
 8. write .sh bash script to run ablation study between different configs (+ vs ,, 
 high mu/lambda, vs low mu/lambda, etc.)
+
