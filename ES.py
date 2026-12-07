@@ -102,6 +102,11 @@ class EvolutionStrategy:
         self.rng = np.random.default_rng(config.seed if rng_seed is None else rng_seed)
 
         self.angle_count = problem_dimension * (problem_dimension - 1) // 2
+        self.rotation_pairs = [
+            (idx_low, idx_high)
+            for idx_low in range(problem_dimension - 1)
+            for idx_high in range(idx_low + 1, problem_dimension)
+        ]
         self.single_learning_rate = (
             1.0 / math.sqrt(problem_dimension)
             if config.single_step_learning_rate is None
@@ -212,18 +217,25 @@ class EvolutionStrategy:
         scaled_angles = offspring_angles.T * self.config.rotation_factor
         cosines = np.cos(scaled_angles)
         sines = np.sin(scaled_angles)
-        angle_index = 0
-        for idx_low in range(self.problem_dimension - 1):
-            for idx_high in range(idx_low + 1, self.problem_dimension):
-                cos_a = cosines[angle_index]
-                sin_a = sines[angle_index]
-                val_low = rotated_step[idx_low]
-                val_high = rotated_step[idx_high]
-                new_high = val_low * sin_a + val_high * cos_a
-                new_low = val_low * cos_a - val_high * sin_a
-                rotated_step[idx_high] = new_high
-                rotated_step[idx_low] = new_low
-                angle_index += 1
+
+        rows = list(rotated_step)
+        buf_high = np.empty_like(rows[0])
+        buf_low = np.empty_like(rows[0])
+        buf_swap = np.empty_like(rows[0])
+        multiply, add, subtract = np.multiply, np.add, np.subtract
+        for angle_index, (idx_low, idx_high) in enumerate(self.rotation_pairs):
+            cos_a = cosines[angle_index]
+            sin_a = sines[angle_index]
+            val_low = rows[idx_low]
+            val_high = rows[idx_high]
+            multiply(val_low, sin_a, out=buf_high)
+            multiply(val_high, cos_a, out=buf_swap)
+            add(buf_high, buf_swap, out=buf_high)
+            multiply(val_low, cos_a, out=buf_swap)
+            multiply(val_high, sin_a, out=buf_low)
+            subtract(buf_swap, buf_low, out=buf_swap)
+            rows[idx_high][:] = buf_high
+            rows[idx_low][:] = buf_swap
         rotated = rotated_step.T
         return rotated[0] if single else rotated
 
@@ -285,7 +297,10 @@ class EvolutionStrategy:
         )
         offspring_angles = recombined_angles + angle_noise
         wrapped_mask = np.abs(offspring_angles) > math.pi
-        offspring_angles[wrapped_mask] -= 2.0 * math.pi * np.sign(offspring_angles[wrapped_mask])
+        correction = 2.0 * math.pi * np.sign(offspring_angles)
+        offspring_angles = np.where(
+            wrapped_mask, offspring_angles - correction, offspring_angles
+        )
 
         uncorrelated_mutation = (
             offspring_step * self.rng.standard_normal((batch_size, self.problem_dimension))
@@ -529,7 +544,7 @@ def run_bbob_experiment(
     problem_dimension: int,
     es_config: EvolutionStrategyConfig,
     problem_ids: range | list[int] = range(1, 25),
-    instance_ids: range | list[int] = range(1, 25),
+    instance_ids: range | list[int] = range(1, 26),
     output_root: str = "data",
     algorithm_name: str = "evolution strategy",
     algorithm_info: str = "Practical assignment part 2 of the EA course",
