@@ -21,7 +21,7 @@ class EvolutionStrategyConfig:
     offspring_count: int = 100
     step_size_mode: StepSizeMode = "individual"
     recombination_mode: RecombinationMode = "intermediary"
-    global_recombination: bool = True
+    global_recombination: bool = False
     recombine_step_sizes_intermediary: bool = True
     recombine_angles: bool = False
     selection_mode: SelectionMode = "comma"
