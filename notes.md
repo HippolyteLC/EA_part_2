@@ -9,6 +9,9 @@
 - [x] Sobol sampling for population init (done, opt-in via --sobol-init)
 - [ ] restarts / trust region (might be too much tweaking of the ES)
 - [ ] .sh script for ablation study (+ vs ,, high/low μ/λ, ...)
+- add timer for runs
+- add incremental run completion
+- consider performance booster: Active CMA-ES (combined with Mirrored Orthogonal Sampling)?
 
 ## Performance summary — algorithm v3 (2026-12-07)
 Fully vectorized (batched offspring generation, recombination, evaluation),
