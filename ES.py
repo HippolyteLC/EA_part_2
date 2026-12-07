@@ -11,6 +11,12 @@ from datetime import datetime
 from importlib.metadata import version as package_version
 from typing import Callable, Literal, NamedTuple, Sequence
 
+# must run before numpy is imported so worker processes inherit single-threaded
+# BLAS instead of oversubscribing cores alongside other pool workers
+for _blas_thread_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_blas_thread_var, "1")
+
+import numba
 import numpy as np
 from scipy.stats import qmc
 # you need to install this package `ioh`. Please see documentations here: 
@@ -37,6 +43,34 @@ PROBLEM_IDS = range(1,25)
 StepSizeMode = Literal["global", "individual", "correlated"]
 RecombinationMode = Literal["intermediary", "discrete"]
 SelectionMode = Literal["comma", "plus"]
+
+
+@numba.njit(cache=True)
+def _givens_rotate_kernel(uncorrelated_step, cosines, sines, rotation_pairs):
+    """Apply the sequential Givens rotations to every row of a batch in-place.
+
+    Compiled kernel for _apply_correlated_rotation: loops over the batch
+    (outer) and the rotation pairs (inner) so each mutated row stays in L1
+    cache. Performs exactly the same floating-point operations in the same
+    order as the vectorized reference implementation, without fast-math, so
+    results match bit for bit.
+    """
+    batch_size, angle_count = cosines.shape
+    for row in range(batch_size):
+        for angle_index in range(angle_count):
+            idx_low = rotation_pairs[angle_index, 0]
+            idx_high = rotation_pairs[angle_index, 1]
+            val_low = uncorrelated_step[row, idx_low]
+            val_high = uncorrelated_step[row, idx_high]
+            uncorrelated_step[row, idx_high] = (
+                val_low * sines[row, angle_index]
+                + val_high * cosines[row, angle_index]
+            )
+            uncorrelated_step[row, idx_low] = (
+                val_low * cosines[row, angle_index]
+                - val_high * sines[row, angle_index]
+            )
+    return uncorrelated_step
 
 
 def _sobol_initial_positions(
@@ -102,11 +136,14 @@ class EvolutionStrategy:
         self.rng = np.random.default_rng(config.seed if rng_seed is None else rng_seed)
 
         self.angle_count = problem_dimension * (problem_dimension - 1) // 2
-        self.rotation_pairs = [
-            (idx_low, idx_high)
-            for idx_low in range(problem_dimension - 1)
-            for idx_high in range(idx_low + 1, problem_dimension)
-        ]
+        self.rotation_pairs = np.array(
+            [
+                (idx_low, idx_high)
+                for idx_low in range(problem_dimension - 1)
+                for idx_high in range(idx_low + 1, problem_dimension)
+            ],
+            dtype=np.int64,
+        ).reshape(self.angle_count, 2)
         self.single_learning_rate = (
             1.0 / math.sqrt(problem_dimension)
             if config.single_step_learning_rate is None
@@ -184,11 +221,14 @@ class EvolutionStrategy:
             parent_indices = self.rng.integers(0, num_parents, size=(batch_size, width))
             return parent_values[parent_indices, np.arange(width)]
 
-        # two distinct parents per offspring: an argsort of one random score per
-        # (offspring, parent) cell yields a uniformly random ordered pair
-        permutations = self.rng.random((batch_size, num_parents)).argsort(axis=1)
-        first_parent = parent_values[permutations[:, 0]]
-        second_parent = parent_values[permutations[:, 1]]
+        # two distinct parents per offspring: drawing the second parent from
+        # num_parents - 1 slots and shifting it past the first parent yields
+        # the same uniformly random ordered pair as sorting random scores
+        first_idx = self.rng.integers(0, num_parents, size=batch_size)
+        second_idx = self.rng.integers(0, num_parents - 1, size=batch_size)
+        second_idx += second_idx >= first_idx
+        first_parent = parent_values[first_idx]
+        second_parent = parent_values[second_idx]
         if mode == "intermediary":
             return (first_parent + second_parent) / 2
         mask = self.rng.integers(0, 2, size=(batch_size, width)).astype(bool)
@@ -202,41 +242,21 @@ class EvolutionStrategy:
         """Apply the angle-parameterised Givens rotations to mutation vectors.
 
         Accepts either a single step vector with its angle vector, or a whole
-        (batch_size, dimension) batch with (batch_size, angle_count) angles. The
-        rotations must be applied sequentially per pair, but each pair rotation
-        is applied to every row of the batch at once.
+        (batch_size, dimension) batch with (batch_size, angle_count) angles.
+        The rotations must be applied sequentially per pair; the compiled
+        kernel applies each pair to every row of the batch.
         """
         single = uncorrelated_step.ndim == 1
         if single:
             uncorrelated_step = uncorrelated_step.reshape(1, -1)
             offspring_angles = offspring_angles.reshape(1, -1)
 
-        # work in (dimension, batch) layout so each rotated coordinate is a
-        # contiguous array over the batch
-        rotated_step = np.ascontiguousarray(uncorrelated_step.T)
-        scaled_angles = offspring_angles.T * self.config.rotation_factor
+        # the kernel mutates its input, so rotate a contiguous copy
+        work = np.array(uncorrelated_step, dtype=float, order="C", copy=True)
+        scaled_angles = offspring_angles * self.config.rotation_factor
         cosines = np.cos(scaled_angles)
         sines = np.sin(scaled_angles)
-
-        rows = list(rotated_step)
-        buf_high = np.empty_like(rows[0])
-        buf_low = np.empty_like(rows[0])
-        buf_swap = np.empty_like(rows[0])
-        multiply, add, subtract = np.multiply, np.add, np.subtract
-        for angle_index, (idx_low, idx_high) in enumerate(self.rotation_pairs):
-            cos_a = cosines[angle_index]
-            sin_a = sines[angle_index]
-            val_low = rows[idx_low]
-            val_high = rows[idx_high]
-            multiply(val_low, sin_a, out=buf_high)
-            multiply(val_high, cos_a, out=buf_swap)
-            add(buf_high, buf_swap, out=buf_high)
-            multiply(val_low, cos_a, out=buf_swap)
-            multiply(val_high, sin_a, out=buf_low)
-            subtract(buf_swap, buf_low, out=buf_swap)
-            rows[idx_high][:] = buf_high
-            rows[idx_low][:] = buf_swap
-        rotated = rotated_step.T
+        rotated = _givens_rotate_kernel(work, cosines, sines, self.rotation_pairs)
         return rotated[0] if single else rotated
 
     def _generate_offspring_batch(

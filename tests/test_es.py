@@ -35,6 +35,116 @@ def _quadratic(position: np.ndarray) -> float:
     return float(np.sum(np.asarray(position) ** 2))
 
 
+def _reference_rotation(
+    uncorrelated_step: np.ndarray,
+    offspring_angles: np.ndarray,
+    rotation_pairs: list[tuple[int, int]],
+    rotation_factor: float,
+) -> np.ndarray:
+    """The original pure-NumPy rotation implementation, kept as reference."""
+    single = uncorrelated_step.ndim == 1
+    if single:
+        uncorrelated_step = uncorrelated_step.reshape(1, -1)
+        offspring_angles = offspring_angles.reshape(1, -1)
+    rotated_step = np.ascontiguousarray(uncorrelated_step.T)
+    scaled_angles = offspring_angles.T * rotation_factor
+    cosines = np.cos(scaled_angles)
+    sines = np.sin(scaled_angles)
+    rows = list(rotated_step)
+    buf_high = np.empty_like(rows[0])
+    buf_low = np.empty_like(rows[0])
+    buf_swap = np.empty_like(rows[0])
+    multiply, add, subtract = np.multiply, np.add, np.subtract
+    for angle_index, (idx_low, idx_high) in enumerate(rotation_pairs):
+        cos_a = cosines[angle_index]
+        sin_a = sines[angle_index]
+        val_low = rows[idx_low]
+        val_high = rows[idx_high]
+        multiply(val_low, sin_a, out=buf_high)
+        multiply(val_high, cos_a, out=buf_swap)
+        add(buf_high, buf_swap, out=buf_high)
+        multiply(val_low, cos_a, out=buf_swap)
+        multiply(val_high, sin_a, out=buf_low)
+        subtract(buf_swap, buf_low, out=buf_swap)
+        rows[idx_high][:] = buf_high
+        rows[idx_low][:] = buf_swap
+    rotated = rotated_step.T
+    return rotated[0] if single else rotated
+
+
+def test_apply_correlated_rotation_matches_numpy_reference():
+    rng = np.random.default_rng(1)
+    for dimension in (1, 2, 5, 20):
+        es = make_es(dimension)
+        pairs = [
+            (low, high)
+            for low in range(dimension - 1)
+            for high in range(low + 1, dimension)
+        ]
+        steps = rng.standard_normal((64, dimension))
+        angles = rng.normal(size=(64, es.angle_count))
+        actual = es._apply_correlated_rotation(steps.copy(), angles)
+        reference = _reference_rotation(
+            steps.copy(), angles, pairs, es.config.rotation_factor
+        )
+        assert np.allclose(actual, reference, atol=1e-12)
+        assert np.array_equal(actual, reference)
+        single_actual = es._apply_correlated_rotation(steps[0].copy(), angles[0])
+        single_reference = _reference_rotation(
+            steps[0].copy(), angles[0], pairs, es.config.rotation_factor
+        )
+        assert np.array_equal(single_actual, single_reference)
+
+
+def _recombine_es(num_parents: int, **overrides) -> EvolutionStrategy:
+    config = EvolutionStrategyConfig(
+        step_size_mode="individual",
+        global_recombination=False,
+        parent_count=num_parents,
+        **overrides,
+    )
+    return EvolutionStrategy(2, config)
+
+
+def test_recombine_without_global_recombination_pairs_distinct_parents():
+    es = _recombine_es(3, seed=5)
+    parent_values = np.array([[1.0, 10.0], [2.0, 20.0], [4.0, 40.0]])
+    batch_size = 30_000
+    offspring = es._recombine_matrix(parent_values, "intermediary", batch_size)
+    pair_indices = ((0, 1), (0, 2), (1, 2))
+    pair_means = [
+        (parent_values[i] + parent_values[j]) / 2 for i, j in pair_indices
+    ]
+    counts = []
+    for row in offspring:
+        matches = [
+            index for index, mean in enumerate(pair_means) if np.array_equal(row, mean)
+        ]
+        assert len(matches) == 1
+        counts.append(matches[0])
+    counts = np.asarray(counts)
+    # uniform pair choice: 10000 per pair, 3 sigma ~ 245
+    assert np.all(np.abs(np.bincount(counts, minlength=3) - batch_size / 3) < 600)
+
+
+def test_recombine_without_global_recombination_two_parents_exact():
+    es = _recombine_es(2, seed=3)
+    parent_values = np.array([[1.0, 1.0], [3.0, 3.0]])
+    offspring = es._recombine_matrix(parent_values, "intermediary", 100)
+    assert np.array_equal(offspring, np.repeat([[2.0, 2.0]], 100, axis=0))
+
+
+def test_recombine_without_global_recombination_is_deterministic():
+    parent_values = np.arange(10, dtype=float).reshape(5, 2)
+    first = _recombine_es(5, seed=11)._recombine_matrix(
+        parent_values, "discrete", 64
+    )
+    second = _recombine_es(5, seed=11)._recombine_matrix(
+        parent_values, "discrete", 64
+    )
+    assert np.array_equal(first, second)
+
+
 def test_rotation_rotates_first_pair_by_given_angle():
     es = make_es(2)
     step = np.array([1.0, 0.0])

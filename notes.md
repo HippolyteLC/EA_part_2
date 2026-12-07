@@ -36,3 +36,22 @@ to ~1.2–1.5 GHz, so N concurrent runs each slow ~N× (4 runs took ~37 s each
 vs 8.2 s solo). Throughput is power-limited, not scheduler-limited (no
 cgroup quota, cpuset 0–7; HT siblings share core resources). Use
 --workers 4 max; 24-config ablation ≈ 14–15 h wall on this machine.
+
+## Performance summary — algorithm v4 (2026-12-07)
+Givens rotation loop JIT-compiled with numba (`_givens_rotate_kernel`,
+`cache=True`, fastmath OFF) — bitwise-identical to the v3 implementation
+(rotation outputs, seeded offspring batches and a full 200k-eval F1 run all
+match exactly; verified in tests/test_es.py against a pure-NumPy reference
+copy). Parent sampling in the `global_recombination=False` branch replaced
+argsort with O(1) integer draws (same uniform ordered-pair distribution,
+different RNG stream — only affects that non-default branch). BLAS thread
+env vars pinned to 1 before numpy import (insurance; no BLAS in the hot
+path). `ALGORITHM_VERSION` bumped to 4 → new experiment folders.
+
+Rotation call (d=20, batch 100), 8 interleaved rounds: old 2919 µs →
+new 1322 µs = 2.2× (kernel alone 137 µs; remaining cost is np.cos/np.sin
+of the (100,190) angle matrix + one copy). End-to-end d20 correlated F1
+run: 7.43 s → 5.24 s (1.42×) in quiet conditions; throttle noise under
+sustained load makes single end-to-end runs unreliable (3 repeats spanned
+5.2–11.1 s). Global/individual modes are unaffected (no rotations) and
+were already at the evaluation+RNG floor.

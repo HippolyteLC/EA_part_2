@@ -3,6 +3,7 @@ numpy==2.4.6
 ioh==0.4.2
 scipy==1.17.1
 matplotlib==3.11.2
+numba==0.68.1
 
 # Test dependencies
 pytest==9.2.0

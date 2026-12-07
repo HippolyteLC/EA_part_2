@@ -13,7 +13,7 @@ StepSizeMode = Literal["global", "individual", "correlated"]
 RecombinationMode = Literal["intermediary", "discrete"]
 SelectionMode = Literal["comma", "plus"]
 
-ALGORITHM_VERSION = "3"
+ALGORITHM_VERSION = "4"
 
 @dataclass
 class EvolutionStrategyConfig:
