@@ -36,13 +36,21 @@ class EvolutionStrategyConfig:
 
 
 def config_label(config: EvolutionStrategyConfig) -> str:
-    """Human-readable, abbreviated description of the configuration."""
+    """Human-readable, abbreviated description of the configuration.
+
+    Non-default recombination flags get a suffix: ``_ssdisc`` for discrete
+    step-size recombination and ``_angrec`` for discrete angle recombination.
+    Both are omitted at their defaults so labels of experiment folders created
+    before these suffixes existed stay unchanged (and remain resumable).
+    """
     seed = "rand" if config.seed is None else str(config.seed)
     sobol = "_sobol" if config.sobol_initialization else ""
+    step_recomb = "" if config.recombine_step_sizes_intermediary else "_ssdisc"
+    angle_recomb = "_angrec" if config.recombine_angles else ""
     return (
         f"mu{config.parent_count}_lam{config.offspring_count}"
         f"_{config.step_size_mode}_{config.recombination_mode}"
-        f"_{config.selection_mode}_seed{seed}{sobol}"
+        f"_{config.selection_mode}_seed{seed}{sobol}{step_recomb}{angle_recomb}"
     )
 
 

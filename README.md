@@ -12,6 +12,8 @@ recombination, and optional scrambled-Sobol population initialization.
 | Path | Purpose |
 | ---- | ------- |
 | `ES.py` | ES implementation (`EvolutionStrategy`) and BBOB experiment runner CLI |
+| `ablation.py` | Full-factorial ablation driver (64 configurations, shared worker pool, smoke mode) |
+| `summarize_ablation.py` | Ablation summary CSVs and per-factor comparison figures |
 | `config.py` | `EvolutionStrategyConfig` dataclass plus config hash/label/experiment-folder helpers |
 | `plot_results.py` | Fixed-target ERT and ECDF figures from IOHprofiler logs |
 | `note.txt` | Working notes on follow-up ideas |
@@ -35,6 +37,24 @@ python -m venv .venv
 .venv/bin/python ES.py                 # defaults: 15 parents, 100 offspring, ...
 .venv/bin/python ES.py --sobol-init    # scrambled-Sobol population initialization
 ```
+
+## Ablation study
+
+```sh
+.venv/bin/python ablation.py --smoke --workers 2   # whole grid, tiny budget, into data/ablation_smoke/
+.venv/bin/python ablation.py --workers 4           # full factorial on BBOB
+.venv/bin/python summarize_ablation.py             # CSVs + figures into plots/ablation/
+```
+
+The grid varies selection (comma/plus), initialization sampling
+(random/Sobol), step-size adaptation (global/individual/correlated),
+position recombination (intermediary/discrete) and step-size recombination
+(intermediary/discrete); angle recombination (copy/discrete) varies only
+within the correlated mode, giving 64 configurations in total. Every
+configuration writes its own experiment folder with a `config.json`
+manifest; `ablation_manifest.json` under the data root indexes all folders
+for the summarizer. Problem folders that already exist are skipped, so an
+interrupted ablation resumes where it stopped.
 
 ## Plotting
 

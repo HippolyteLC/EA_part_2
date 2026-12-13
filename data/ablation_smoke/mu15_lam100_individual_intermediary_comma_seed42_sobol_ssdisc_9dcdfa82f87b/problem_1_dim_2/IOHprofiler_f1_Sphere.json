@@ -1,0 +1,17 @@
+{
+	"version": "0.4.2", 
+	"suite": "unknown_suite", 
+	"function_id": 1, 
+	"function_name": "Sphere", 
+	"maximization": false, 
+	"algorithm": {"name": "evolution strategy", "info": "Ablation study | mu15_lam100_individual_intermediary_comma_seed42_sobol_ssdisc_9dcdfa82f87b"},
+	"attributes": ["evaluations", "raw_y"],
+	"scenarios": [
+		{"dimension": 2,
+		"path": "data_f1_Sphere/IOHprofiler_f1_DIM2.dat",
+		"runs": [
+			{"instance": 1, "evals": 300, "best": {"evals": 299, "y": 0.0014446123755081357, "x": [0.2891859393837223, -1.1677852533276298]}},
+			{"instance": 2, "evals": 300, "best": {"evals": 247, "y": 0.00731338058190795, "x": [-3.983296141781004, -2.9006968778087163]}}
+		]}
+	]
+}

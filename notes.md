@@ -8,7 +8,11 @@
 - [ ] PCA / dimension reduction to improve performance?
 - [x] Sobol sampling for population init (done, opt-in via --sobol-init)
 - [ ] restarts / trust region (might be too much tweaking of the ES)
-- [ ] .sh script for ablation study (+ vs ,, high/low μ/λ, ...)
+- [x] ablation script for full factorial over (+ vs ,), random/Sobol init,
+      global/individual/correlated step sizes, intermediary/discrete position
+      recombination and step-size recombination, copy/discrete angle
+      recombination (implemented as `ablation.py` + `summarize_ablation.py`;
+      μ/λ grid not included)
 - add timer for runs
 - add incremental run completion
 - consider performance booster: Active CMA-ES (combined with Mirrored Orthogonal Sampling)?
