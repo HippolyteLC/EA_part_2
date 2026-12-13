@@ -54,6 +54,40 @@ FACTOR_ORDER = (
     "angle_recombination",
 )
 
+# colorblind-safe Okabe-Ito palette; FACTOR_LEVEL_COLORS assigns a fixed color
+# to every ablation factor level so curves keep their color across panels,
+# dimensions and figures
+OKABE_ITO = (
+    "#000000",
+    "#E69F00",
+    "#56B4E9",
+    "#009E73",
+    "#F0E442",
+    "#0072B2",
+    "#D55E00",
+    "#CC79A7",
+)
+FACTOR_LEVEL_COLORS = {
+    "selection": {"comma": "#0072B2", "plus": "#E69F00"},
+    "sampling": {"random": "#0072B2", "sobol": "#E69F00"},
+    "step_size": {
+        "global": "#E69F00",
+        "individual": "#CC79A7",
+        "correlated": "#0072B2",
+    },
+    "recombination": {"intermediary": "#0072B2", "discrete": "#E69F00"},
+    "step_size_recombination": {"intermediary": "#0072B2", "discrete": "#E69F00"},
+    "angle_recombination": {"copy": "#0072B2", "discrete": "#E69F00"},
+}
+
+
+def _level_color(factor: str, level: str, index: int = 0) -> str:
+    """Color for a factor level; falls back to the palette for unknown levels."""
+    mapping = FACTOR_LEVEL_COLORS.get(factor, {})
+    if level in mapping:
+        return mapping[level]
+    return OKABE_ITO[index % len(OKABE_ITO)]
+
 
 @dataclass
 class AblationCell:
@@ -257,9 +291,11 @@ def _pooled_level_curves(
 def plot_ecdf_overlay(plt, cells: list[AblationCell], dimension: int, out_dir: str) -> str:
     cells_with_dim = [cell for cell in cells if dimension in cell.stats_by_dim]
     x_right = EVALS_PER_DIMENSION * 1.05
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
     step_levels = sorted({cell.factors["step_size"] for cell in cells_with_dim})
-    color_of = {level: colors[index % len(colors)] for index, level in enumerate(step_levels)}
+    color_of = {
+        level: _level_color("step_size", level, index)
+        for index, level in enumerate(step_levels)
+    }
     curves = []
     x_left = 1.0
     for cell in cells_with_dim:
@@ -276,8 +312,8 @@ def plot_ecdf_overlay(plt, cells: list[AblationCell], dimension: int, out_dir: s
             xs,
             ys,
             color=color_of[cell.factors["step_size"]],
-            alpha=0.3,
-            linewidth=0.8,
+            alpha=0.35,
+            linewidth=1.0,
         )
     ax.set_xlim(left=0.5 * x_left, right=x_right)
     ax.set_xscale("log")
@@ -309,9 +345,15 @@ def plot_factor_marginals(
         x_left = 1.0
         for aggregated, _, _, _ in curves:
             x_left = min(x_left, float(np.nanmin(aggregated)))
-        for aggregated, total, level, count in curves:
+        for index, (aggregated, total, level, count) in enumerate(curves):
             xs, ys = ecdf_curve(aggregated, total, x_left=0.5 * x_left, x_right=x_right)
-            ax.plot(xs, ys, label=f"{level} ({count} cfg)", linewidth=1.5)
+            ax.plot(
+                xs,
+                ys,
+                color=_level_color(factor, level, index),
+                label=f"{level} ({count} cfg)",
+                linewidth=1.5,
+            )
         ax.set_title(factor.replace("_", " "), fontsize=10)
         ax.set_xscale("log")
         ax.set_xlabel("Evaluations / dimension", fontsize=8)
