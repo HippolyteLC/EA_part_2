@@ -39,12 +39,11 @@ from config import (
     config_hash,
     experiment_dirname,
 )
-from ES import (
+from ES import EVALUATIONS_PER_DIMENSION, EvolutionStrategy
+from experiment_runner import (
     DIMENSIONS,
-    EVALUATIONS_PER_DIMENSION,
     INSTANCE_IDS,
     PROBLEM_IDS,
-    EvolutionStrategy,
     ProblemFolderTask,
     _run_problem_folder,
     prepare_experiment_dir,

@@ -62,3 +62,13 @@ run: 7.43 s → 5.24 s (1.42×) in quiet conditions; throttle noise under
 sustained load makes single end-to-end runs unreliable (3 repeats spanned
 5.2–11.1 s). Global/individual modes are unaffected (no rotations) and
 were already at the evaluation+RNG floor.
+
+2026-12-13: Refactored for the assignment. `experiment_runner.py` now holds
+all benchmark code (CLI, resumable folders, worker pool; run via
+`.venv/bin/python experiment_runner.py`); `ES.py` is the self-contained
+algorithm module; `config.py` unchanged (hashes/labels identical, folders
+resumable). New `s4099699_s2358093_ES.py` = assignment entry point (class
+with explicit hyperparameters, `s4099699_s2358093_ES()(problem)`, no setup,
+returns None, default budget 10000·d, seed 42). The old broken template
+stub was removed. `pseudocode.tex` holds high-level pseudocode for the
+report (needs algorithm + algpseudocode packages). 43 tests pass.

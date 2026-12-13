@@ -9,6 +9,7 @@ import pytest
 from ioh import ProblemClass, get_problem
 
 import ES
+import experiment_runner
 from config import (
     ALGORITHM_VERSION,
     EvolutionStrategyConfig,
@@ -16,14 +17,18 @@ from config import (
     config_hash,
 )
 from ES import (
+    EVALUATIONS_PER_DIMENSION,
     SEARCH_SPACE_MAX,
     SEARCH_SPACE_MIN,
     EvolutionStrategy,
+)
+from experiment_runner import (
     config_from_args,
     prepare_experiment_dir,
     run_bbob_experiment,
     run_single_problem_instance,
 )
+from s4099699_s2358093_ES import s4099699_s2358093_ES
 
 
 def make_es(dimension: int, **overrides) -> EvolutionStrategy:
@@ -238,7 +243,7 @@ def test_prepare_experiment_dir_rejects_conflicting_manifest(tmp_path):
 
 
 def test_run_bbob_experiment_skips_existing_problem_folders(tmp_path, monkeypatch):
-    monkeypatch.setattr(ES, "EVALUATIONS_PER_DIMENSION", 200)
+    monkeypatch.setattr(experiment_runner, "EVALUATIONS_PER_DIMENSION", 200)
     config = EvolutionStrategyConfig(parent_count=2, offspring_count=4, seed=1)
     run_bbob_experiment(
         problem_dimension=2,
@@ -264,7 +269,7 @@ def test_run_bbob_experiment_skips_existing_problem_folders(tmp_path, monkeypatc
 
 
 def test_instances_run_on_distinct_fresh_problems(tmp_path, monkeypatch):
-    monkeypatch.setattr(ES, "EVALUATIONS_PER_DIMENSION", 200)
+    monkeypatch.setattr(experiment_runner, "EVALUATIONS_PER_DIMENSION", 200)
     config = EvolutionStrategyConfig(parent_count=2, offspring_count=4, seed=1)
     results = run_bbob_experiment(
         problem_dimension=2,
@@ -293,7 +298,7 @@ def test_print_problem_summary_uses_stored_optimal_value(capsys):
         evaluations_used=5,
         optimal_value=0.25,
     )
-    ES.print_problem_summary(problem_id=1, dimension=2, instance_results=[result])
+    experiment_runner.print_problem_summary(problem_id=1, dimension=2, instance_results=[result])
     captured = capsys.readouterr()
     assert "1.025000e+01" in captured.out
 
@@ -303,7 +308,7 @@ def test_print_problem_summary_requires_optimal_value():
         best_solution=np.zeros(2), best_fitness=1.0, evaluations_used=1
     )
     with pytest.raises(ValueError):
-        ES.print_problem_summary(
+        experiment_runner.print_problem_summary(
             problem_id=1, dimension=2, instance_results=[result]
         )
 
@@ -349,7 +354,7 @@ def test_sobol_initialization_suppresses_balance_warning():
 
 
 def test_run_bbob_experiment_with_sobol_initialization(tmp_path, monkeypatch):
-    monkeypatch.setattr(ES, "EVALUATIONS_PER_DIMENSION", 200)
+    monkeypatch.setattr(experiment_runner, "EVALUATIONS_PER_DIMENSION", 200)
     config = EvolutionStrategyConfig(
         parent_count=2, offspring_count=4, seed=1, sobol_initialization=True
     )
@@ -390,7 +395,7 @@ def test_apply_correlated_rotation_batch_matches_single_rows():
 
 
 def test_parallel_workers_match_serial_results(tmp_path, monkeypatch):
-    monkeypatch.setattr(ES, "EVALUATIONS_PER_DIMENSION", 200)
+    monkeypatch.setattr(experiment_runner, "EVALUATIONS_PER_DIMENSION", 200)
     config = EvolutionStrategyConfig(parent_count=2, offspring_count=4, seed=1)
     serial_results = run_bbob_experiment(
         problem_dimension=2,
@@ -420,3 +425,20 @@ def test_parallel_workers_match_serial_results(tmp_path, monkeypatch):
         sorted((tmp_path / "parallel").rglob("*.dat")),
     ):
         assert serial_dat.read_bytes() == parallel_dat.read_bytes()
+
+
+def test_assignment_class_runs_full_budget_without_setup():
+    problem = get_problem(fid=1, dimension=2, instance=1, problem_class=ProblemClass.BBOB)
+    result = s4099699_s2358093_ES()(problem)
+    assert result is None
+    assert problem.state.evaluations == EVALUATIONS_PER_DIMENSION * 2
+
+
+def test_assignment_class_respects_custom_budget():
+    problem = get_problem(fid=2, dimension=5, instance=3, problem_class=ProblemClass.BBOB)
+    s4099699_s2358093_ES(budget=50)(problem)
+    assert problem.state.evaluations == 50
+
+
+def test_assignment_class_defaults_match_config_defaults():
+    assert s4099699_s2358093_ES().config == EvolutionStrategyConfig()
