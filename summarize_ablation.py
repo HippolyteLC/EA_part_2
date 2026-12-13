@@ -8,7 +8,10 @@ parses the IOHprofiler logs of every listed experiment folder, and writes:
 - ablation_detail.csv        one row per configuration, dimension and problem
 - factor_summary.csv         pooled solved fraction / ERT per factor level
 - ecdf_overlay_dim<d>.png    every configuration on one ECDF per dimension
-- factor_marginals_dim<d>.png per-factor level ECDFs pooled across the grid
+- ert_overlay_dim<d>.png     every configuration on one ERT-vs-target plot
+- factor_marginals.png       per-factor level ECDFs pooled across the grid,
+                             one curve per level and dimension
+- ert_marginals.png          per-factor level ERT curves in the same layout
 
 Targets follow the COCO convention (see plot_results); the headline metric is
 the fraction of runs reaching Deltaf <= 1e-8 within the budget. Angle
@@ -87,6 +90,29 @@ def _level_color(factor: str, level: str, index: int = 0) -> str:
     if level in mapping:
         return mapping[level]
     return OKABE_ITO[index % len(OKABE_ITO)]
+
+
+DIMENSION_STYLES = {2: "-", 5: "--", 20: ":"}
+DIMENSION_STYLE_FALLBACK = ("-", "--", "-.")
+
+
+def _dimension_style(dimension: int, index: int) -> str:
+    """Linestyle identifying a dimension in the combined marginals grids."""
+    if dimension in DIMENSION_STYLES:
+        return DIMENSION_STYLES[dimension]
+    return DIMENSION_STYLE_FALLBACK[index % len(DIMENSION_STYLE_FALLBACK)]
+
+
+def _ert_per_target(hits: np.ndarray, budget: float) -> np.ndarray:
+    """Expected running time per target column of a (runs x targets) hit array."""
+    n_solved = np.sum(~np.isnan(hits), axis=0)
+    total = np.nansum(hits, axis=0) + (hits.shape[0] - n_solved) * budget
+    return np.divide(
+        total,
+        n_solved,
+        out=np.full(hits.shape[1], np.nan),
+        where=n_solved > 0,
+    )
 
 
 @dataclass
@@ -261,10 +287,11 @@ def build_factor_rows(cells: list[AblationCell], targets: np.ndarray) -> list[di
     return rows
 
 
-def _pooled_level_curves(
+def _pooled_level_hits(
     cells: list[AblationCell], dimension: int, factor: str
-) -> list[tuple[np.ndarray, int, str, int]]:
-    curves = []
+) -> list[tuple[np.ndarray, str, int]]:
+    """Pooled (runs x targets) hit arrays per factor level at one dimension."""
+    pooled = []
     for level in sorted(
         {
             cell.factors[factor]
@@ -281,11 +308,10 @@ def _pooled_level_curves(
         if not grouped:
             continue
         hits = np.vstack([stats.hits for stats in grouped])
-        aggregated = hits.flatten() / dimension
-        if np.isnan(aggregated).all():
+        if np.isnan(hits).all():
             continue
-        curves.append((aggregated, hits.size, level, len(grouped)))
-    return curves
+        pooled.append((hits, level, len(grouped)))
+    return pooled
 
 
 def plot_ecdf_overlay(plt, cells: list[AblationCell], dimension: int, out_dir: str) -> str:
@@ -336,22 +362,28 @@ def plot_ecdf_overlay(plt, cells: list[AblationCell], dimension: int, out_dir: s
 
 
 def plot_factor_marginals(
-    plt, cells: list[AblationCell], dimension: int, out_dir: str
+    plt, cells: list[AblationCell], dimensions: list[int], out_dir: str
 ) -> str:
+    """Per-factor level ECDFs pooled across the grid, all dimensions in one grid."""
     fig, axes = plt.subplots(2, 3, figsize=(13.5, 8.0), layout="constrained")
     x_right = EVALS_PER_DIMENSION * 1.05
     for ax, factor in zip(axes.flat, FACTOR_ORDER):
-        curves = _pooled_level_curves(cells, dimension, factor)
+        panel_curves = []
         x_left = 1.0
-        for aggregated, _, _, _ in curves:
-            x_left = min(x_left, float(np.nanmin(aggregated)))
-        for index, (aggregated, total, level, count) in enumerate(curves):
+        for dim_index, dimension in enumerate(dimensions):
+            for hits, level, count in _pooled_level_hits(cells, dimension, factor):
+                aggregated = hits.flatten() / dimension
+                panel_curves.append(
+                    (aggregated, hits.size, level, count, dimension, dim_index)
+                )
+                x_left = min(x_left, float(np.nanmin(aggregated)))
+        for aggregated, total, level, count, dimension, dim_index in panel_curves:
             xs, ys = ecdf_curve(aggregated, total, x_left=0.5 * x_left, x_right=x_right)
             ax.plot(
                 xs,
                 ys,
-                color=_level_color(factor, level, index),
-                label=f"{level} ({count} cfg)",
+                color=_level_color(factor, level),
+                linestyle=_dimension_style(dimension, dim_index),
                 linewidth=1.5,
             )
         ax.set_title(factor.replace("_", " "), fontsize=10)
@@ -361,12 +393,190 @@ def plot_factor_marginals(
         ax.tick_params(labelsize=8)
         ax.grid(True, which="both", alpha=0.3)
         ax.set_xlim(left=0.5 * x_left, right=x_right)
-        if curves:
-            ax.legend(loc="lower right", fontsize=8)
-    fig.suptitle(
-        f"BBOB ablation factor marginals — n = {dimension}", fontsize=13
+        if panel_curves:
+            seen: dict[str, int] = {}
+            for _, _, level, count, _, _ in panel_curves:
+                seen.setdefault(level, count)
+            handles = [
+                plt.Line2D(
+                    [],
+                    [],
+                    color=_level_color(factor, level),
+                    label=f"{level} ({count} cfg)",
+                )
+                for level, count in seen.items()
+            ]
+            ax.legend(handles=handles, loc="lower right", fontsize=8)
+    style_handles = [
+        plt.Line2D(
+            [],
+            [],
+            color="0.3",
+            linestyle=_dimension_style(dimension, dim_index),
+            label=f"n = {dimension}",
+        )
+        for dim_index, dimension in enumerate(dimensions)
+    ]
+    fig.suptitle("BBOB ablation factor marginals (ECDF)", fontsize=13)
+    fig.legend(
+        handles=style_handles,
+        loc="outside lower center",
+        ncol=max(1, len(dimensions)),
+        frameon=False,
+        fontsize=9,
     )
-    path = os.path.join(out_dir, f"factor_marginals_dim{dimension}.png")
+    path = os.path.join(out_dir, "factor_marginals.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
+def plot_ert_overlay(
+    plt,
+    cells: list[AblationCell],
+    targets: np.ndarray,
+    dimension: int,
+    out_dir: str,
+) -> str:
+    """ERT versus target precision for every configuration at one dimension."""
+    cells_with_dim = [cell for cell in cells if dimension in cell.stats_by_dim]
+    step_levels = sorted({cell.factors["step_size"] for cell in cells_with_dim})
+    color_of = {
+        level: _level_color("step_size", level, index)
+        for index, level in enumerate(step_levels)
+    }
+    curves = []
+    easiest: float | None = None
+    hardest: float | None = None
+    for cell in cells_with_dim:
+        stats = cell.stats_by_dim[dimension]
+        ert = _ert_per_target(stats.hits, stats.budget) / stats.dimension
+        if np.isnan(ert).all():
+            continue
+        curves.append((ert, cell))
+        finite = targets[~np.isnan(ert)]
+        easiest = (
+            float(finite.max())
+            if easiest is None
+            else max(easiest, float(finite.max()))
+        )
+        hardest = (
+            float(finite.min())
+            if hardest is None
+            else min(hardest, float(finite.min()))
+        )
+    fig, ax = plt.subplots(figsize=(7.0, 5.0))
+    for ert, cell in curves:
+        ax.plot(
+            targets,
+            ert,
+            color=color_of[cell.factors["step_size"]],
+            alpha=0.35,
+            linewidth=1.0,
+        )
+    if easiest is not None:
+        ax.set_xlim(easiest * 1.3, hardest * 0.7)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel("Target precision Δf")
+    ax.set_ylabel("ERT / dimension")
+    ax.set_title(f"BBOB ablation ERT — {len(curves)} configurations, n = {dimension}")
+    ax.grid(True, which="both", alpha=0.3)
+    handles = [
+        plt.Line2D([], [], color=color_of[level], label=f"step size: {level}")
+        for level in step_levels
+    ]
+    ax.legend(handles=handles, loc="upper left", fontsize=9)
+    fig.tight_layout()
+    path = os.path.join(out_dir, f"ert_overlay_dim{dimension}.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
+def plot_ert_marginals(
+    plt,
+    cells: list[AblationCell],
+    targets: np.ndarray,
+    dimensions: list[int],
+    out_dir: str,
+) -> str:
+    """Per-factor level ERT curves pooled across the grid, all dimensions in one grid."""
+    fig, axes = plt.subplots(2, 3, figsize=(13.5, 8.0), layout="constrained")
+    for ax, factor in zip(axes.flat, FACTOR_ORDER):
+        panel_curves = []
+        easiest: float | None = None
+        hardest: float | None = None
+        for dim_index, dimension in enumerate(dimensions):
+            budget = EVALS_PER_DIMENSION * dimension
+            for hits, level, count in _pooled_level_hits(cells, dimension, factor):
+                ert = _ert_per_target(hits, budget) / dimension
+                if np.isnan(ert).all():
+                    continue
+                panel_curves.append((ert, level, count, dimension, dim_index))
+                finite = targets[~np.isnan(ert)]
+                easiest = (
+                    float(finite.max())
+                    if easiest is None
+                    else max(easiest, float(finite.max()))
+                )
+                hardest = (
+                    float(finite.min())
+                    if hardest is None
+                    else min(hardest, float(finite.min()))
+                )
+        for ert, level, count, dimension, dim_index in panel_curves:
+            ax.plot(
+                targets,
+                ert,
+                color=_level_color(factor, level),
+                linestyle=_dimension_style(dimension, dim_index),
+                marker="o",
+                markersize=2.5,
+                linewidth=1.5,
+            )
+        ax.set_title(factor.replace("_", " "), fontsize=10)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlabel("Target precision Δf", fontsize=8)
+        ax.set_ylabel("ERT / dimension", fontsize=8)
+        ax.tick_params(labelsize=8)
+        ax.grid(True, which="both", alpha=0.3)
+        if easiest is not None:
+            ax.set_xlim(easiest * 1.3, hardest * 0.7)
+        if panel_curves:
+            seen: dict[str, int] = {}
+            for _, level, count, _, _ in panel_curves:
+                seen.setdefault(level, count)
+            handles = [
+                plt.Line2D(
+                    [],
+                    [],
+                    color=_level_color(factor, level),
+                    label=f"{level} ({count} cfg)",
+                )
+                for level, count in seen.items()
+            ]
+            ax.legend(handles=handles, loc="upper left", fontsize=8)
+    style_handles = [
+        plt.Line2D(
+            [],
+            [],
+            color="0.3",
+            linestyle=_dimension_style(dimension, dim_index),
+            label=f"n = {dimension}",
+        )
+        for dim_index, dimension in enumerate(dimensions)
+    ]
+    fig.suptitle("BBOB ablation factor marginals (ERT)", fontsize=13)
+    fig.legend(
+        handles=style_handles,
+        loc="outside lower center",
+        ncol=max(1, len(dimensions)),
+        frameon=False,
+        fontsize=9,
+    )
+    path = os.path.join(out_dir, "ert_marginals.png")
     fig.savefig(path, dpi=150)
     plt.close(fig)
     return path
@@ -448,7 +658,9 @@ def main(argv: list[str] | None = None) -> int:
     dimensions = sorted({dim for cell in cells for dim in cell.stats_by_dim})
     for dimension in dimensions:
         figures.append(plot_ecdf_overlay(plt, cells, dimension, args.out_dir))
-        figures.append(plot_factor_marginals(plt, cells, dimension, args.out_dir))
+        figures.append(plot_ert_overlay(plt, cells, targets, dimension, args.out_dir))
+    figures.append(plot_factor_marginals(plt, cells, dimensions, args.out_dir))
+    figures.append(plot_ert_marginals(plt, cells, targets, dimensions, args.out_dir))
 
     total_runs = sum(row["n_runs"] for row in summary_rows)
     print(
